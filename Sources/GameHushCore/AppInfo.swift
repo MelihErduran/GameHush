@@ -35,7 +35,10 @@ public struct AppPaths: Hashable, Sendable {
 }
 
 /// Shared loggers. Follow along with:
-/// `/usr/bin/log stream --predicate 'subsystem == "io.github.meliherduran.GameHush"'`
+/// `/usr/bin/log stream --level info --predicate 'subsystem == "io.github.meliherduran.GameHush"'`
+///
+/// macOS keeps `notice` and above for days but `info` only for minutes. Use `notice` for what a bug
+/// report needs, such as each change that is made or undone, and `info` for detail and script output.
 public enum Log {
     public static let app = Logger(subsystem: AppInfo.bundleIdentifier, category: "app")
     public static let detector = Logger(subsystem: AppInfo.bundleIdentifier, category: "detector")

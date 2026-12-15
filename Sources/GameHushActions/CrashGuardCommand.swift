@@ -42,7 +42,7 @@ public enum CrashGuardCommand {
                 reportReady()
                 Log.crashGuard.info("Watching GameHush \(parent, privacy: .public)")
                 await watch.waitForExit()
-                Log.crashGuard.info("GameHush \(parent, privacy: .public) has exited")
+                Log.crashGuard.notice("GameHush \(parent, privacy: .public) has exited")
             } else {
                 Log.crashGuard.error("GameHush \(parent, privacy: .public) exited before the guard was watching")
             }
@@ -195,7 +195,7 @@ struct CrashRestorer: Sendable {
             Log.crashGuard.error("The session file is unreadable (\(reason, privacy: .public)); restoring anyway")
         }
         guard case .restore(let snapshot, let game) = decision(for: load) else {
-            Log.crashGuard.info("Nothing to restore")
+            Log.crashGuard.notice("Nothing to restore")
             return true
         }
         let context = ActionContext(game: game, trigger: .crashRecovery)
@@ -205,7 +205,7 @@ struct CrashRestorer: Sendable {
             }
             do {
                 try await action.deactivate(context, restoring: snapshot)
-                Log.crashGuard.info("Restored \(action.descriptor.id, privacy: .public)")
+                Log.crashGuard.notice("Restored \(action.descriptor.id, privacy: .public)")
                 return true
             } catch {
                 Log.crashGuard.error(

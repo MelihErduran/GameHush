@@ -66,11 +66,11 @@ public struct SpotlightShortcutAction: Action {
         if hotKeys.savedEnabledSetting(for: .spotlightSearch) == false {
             if snapshot?.values[Self.savedEnabledKey] == "false" {
                 // Saved as off while the shortcut was on, before the game: not a choice made since.
-                Log.actions.info("Spotlight shortcut was saved as off before the game too; turning it back on")
+                Log.actions.notice("Spotlight shortcut was saved as off before the game too; turning it back on")
             } else {
                 // The user switched it off in System Settings since GameHush turned it off. Also
                 // the answer without a snapshot, or with one written before this value existed.
-                Log.actions.info("Spotlight shortcut is turned off in System Settings, so it stays off")
+                Log.actions.notice("Spotlight shortcut is turned off in System Settings, so it stays off")
                 return
             }
         }

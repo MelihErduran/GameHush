@@ -43,7 +43,7 @@ public struct HooksAction: Action {
         let results = await runner.run(event, in: directory, game: context.game)
         let failures = results.filter { !$0.outcome.isSuccess }
         if failures.isEmpty {
-            Log.hooks.info(
+            Log.hooks.notice(
                 "Ran \(results.count, privacy: .public) \(event.rawValue, privacy: .public) hooks (\(context.trigger.rawValue, privacy: .public))"
             )
         } else {

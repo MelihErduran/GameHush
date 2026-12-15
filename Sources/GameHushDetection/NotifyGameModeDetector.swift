@@ -135,7 +135,7 @@ final class LiveObservation {
             isRunning: Self.isRunning
         )
         if let state {
-            Log.detector.info("Game Mode is now \(state.logDescription, privacy: .public)")
+            Log.detector.notice("Game Mode is now \(state.logDescription, privacy: .public)")
             continuation.yield(state)
         }
         updatePolling()

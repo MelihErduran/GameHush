@@ -201,7 +201,7 @@ public actor GuardProcess: CrashGuarding {
 
         switch outcome {
         case .ready:
-            Log.crashGuard.info("gamehush-guard \(pid, privacy: .public) is watching")
+            Log.crashGuard.notice("gamehush-guard \(pid, privacy: .public) is watching")
             return pid
         case .closed(let output):
             let status = stopAndCollect(pid)

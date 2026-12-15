@@ -330,7 +330,7 @@ public actor AutomationEngine: AutomationControlling {
             return
         }
         guard let snapshot else {
-            Log.engine.info("\(slot.id, privacy: .public) is already in place; leaving it alone")
+            Log.engine.notice("\(slot.id, privacy: .public) is already in place; leaving it alone")
             slot.isSkippedUntilNextActive = true
             return
         }
@@ -359,7 +359,7 @@ public actor AutomationEngine: AutomationControlling {
             slot.isActivated = true
             slot.isApplied = true
             slot.lastError = nil
-            Log.engine.info("Applied \(slot.id, privacy: .public)")
+            Log.engine.notice("Applied \(slot.id, privacy: .public)")
         case .failure where wasCancelled:
             Log.engine.info("Stopped applying \(slot.id, privacy: .public): no longer wanted")
         case .failure(let error):
@@ -394,7 +394,7 @@ public actor AutomationEngine: AutomationControlling {
         slot.isApplied = false
         slot.failedUndoCount = 0
         if !slot.isLastErrorFromApplying { slot.lastError = nil }
-        Log.engine.info("Undid \(slot.id, privacy: .public)")
+        Log.engine.notice("Undid \(slot.id, privacy: .public)")
         publish()
         return true
     }
