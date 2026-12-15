@@ -142,9 +142,14 @@ import Testing
         }
     }
 
-    @Test func throwsWhenTheGuardQuitsBeforeItIsReady() async throws {
-        try await withGuard("echo 'cannot restore'\nexit 69") { guardProcess in
-            await #expect(throws: GuardLaunchError.quit(status: "exited with status 69")) {
+    /// The second one says something else than "ready" and is ended for it.
+    @Test(arguments: [
+        ("exit 69", "exited with status 69"),
+        ("echo 'cannot restore'\nexec sleep 600", "was ended by signal 9"),
+    ])
+    func throwsWhenTheGuardQuitsBeforeItIsReady(body: String, status: String) async throws {
+        try await withGuard(body) { guardProcess in
+            await #expect(throws: GuardLaunchError.quit(status: status)) {
                 try await guardProcess.ensureRunning()
             }
             // A guard that never reported ready is neither replaced nor lost: the caller has the error.
@@ -376,11 +381,7 @@ import Testing
 
     /// `GuardProcess` relies on this for a guard that exits before its exit source is set up.
     @Test func dispatchReportsAChildThatExitedBeforeTheSourceWasMade() async throws {
-        var pid: pid_t = 0
-        let argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
-        let envp: [UnsafeMutablePointer<CChar>?] = [nil]
-        defer { argv.forEach { free($0) } }
-        try #require(posix_spawn(&pid, "/usr/bin/true", nil, nil, argv, envp) == 0)
+        let pid = try spawnShell("exit 0")
         waitForExitWithoutCollecting(pid)
         defer { killAndCollect(pid) }
 

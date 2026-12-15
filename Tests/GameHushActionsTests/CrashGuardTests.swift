@@ -32,34 +32,28 @@ import Testing
 /// Watches real child processes of the test runner. The "parent" check is replaced, because the
 /// test runner is not their child.
 @Suite struct ParentWatchTests {
-    private func spawn(_ script: String, input: Pipe? = nil) throws -> Process {
-        let process = Process()
-        process.executableURL = URL(filePath: "/bin/sh")
-        process.arguments = ["-c", script]
-        if let input { process.standardInput = input }
-        try process.run()
-        return process
-    }
-
     @Test func noticesAKill() async throws {
-        let process = try spawn("exec sleep 600")
-        let pid = process.processIdentifier
+        let pid = try spawnShell("exec sleep 600")
+        defer { killAndCollect(pid) }
         let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
         kill(pid, SIGKILL)
         await watch.waitForExit()
-        process.waitUntilExit()
     }
 
     @Test func noticesANormalExit() async throws {
-        let input = Pipe()
-        let process = try spawn("read line; exit 3", input: input)
-        let pid = process.processIdentifier
-        let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
-        try input.fileHandleForWriting.close()
-        await watch.waitForExit()
-        process.waitUntilExit()
-        #expect(process.terminationReason == .exit)
-        #expect(process.terminationStatus == 3)
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let exitNow = directory.appending(path: "exit-now")
+        let pid = try spawnShell("until [ -e '\(exitNow.path)' ]; do sleep 0.01; done; exit 3")
+        do {
+            let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
+            try Data().write(to: exitNow)
+            await watch.waitForExit()
+        } catch {
+            killAndCollect(pid)
+            throw error
+        }
+        #expect(killAndCollect(pid) == 3 << 8)
     }
 
     /// A pipe would stay open while the app's scripts hold an inherited copy; the exit event does not.
@@ -67,12 +61,8 @@ import Testing
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let childFile = directory.appending(path: "child")
-        let process = try spawn("sleep 600 & echo $! > '\(childFile.path)'; exec sleep 600")
-        let pid = process.processIdentifier
-        defer {
-            kill(pid, SIGKILL)
-            process.waitUntilExit()
-        }
+        let pid = try spawnShell("sleep 600 & echo $! > '\(childFile.path)'; exec sleep 600")
+        defer { killAndCollect(pid) }
         let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
 
         var child: pid_t?
@@ -91,19 +81,15 @@ import Testing
     }
 
     @Test func isNilWhenTheProcessIsNoLongerTheParent() throws {
-        let process = try spawn("exec sleep 600")
-        defer {
-            kill(process.processIdentifier, SIGKILL)
-            process.waitUntilExit()
-        }
+        let pid = try spawnShell("exec sleep 600")
+        defer { killAndCollect(pid) }
         // An orphaned guard reports launchd as its parent.
-        #expect(try ParentWatch(parent: process.processIdentifier, currentParent: { 1 }) == nil)
+        #expect(try ParentWatch(parent: pid, currentParent: { 1 }) == nil)
     }
 
     @Test func isNilWhenTheProcessIsGone() throws {
-        let process = try spawn("exit 0")
-        process.waitUntilExit()
-        let pid = process.processIdentifier
+        let pid = try spawnShell("exit 0")
+        killAndCollect(pid)
         #expect(try ParentWatch(parent: pid, currentParent: { pid }) == nil)
     }
 }

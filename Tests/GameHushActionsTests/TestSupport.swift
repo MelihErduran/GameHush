@@ -208,15 +208,43 @@ func makeTemporaryDirectory() throws -> URL {
     return url
 }
 
+/// Starts a shell script as a child of this process, with nothing inherited. The test collects it.
+///
+/// Not Foundation's `Process`: its `waitUntilExit` now and then never returns when it is called on
+/// another thread than `run`, which happens after an `await`.
+func spawnShell(_ script: String) throws -> pid_t {
+    var fileActions: posix_spawn_file_actions_t?
+    posix_spawn_file_actions_init(&fileActions)
+    defer { posix_spawn_file_actions_destroy(&fileActions) }
+    for descriptor in STDIN_FILENO...STDERR_FILENO {
+        posix_spawn_file_actions_addopen(&fileActions, descriptor, "/dev/null", O_RDWR, 0)
+    }
+    var attributes: posix_spawnattr_t?
+    posix_spawnattr_init(&attributes)
+    defer { posix_spawnattr_destroy(&attributes) }
+    posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+
+    let argv = ["/bin/sh", "-c", script].map { strdup($0) } + [nil]
+    let envp: [UnsafeMutablePointer<CChar>?] = [strdup("PATH=/usr/bin:/bin"), nil]
+    defer { (argv + envp).forEach { free($0) } }
+    var pid: pid_t = 0
+    let result = posix_spawn(&pid, "/bin/sh", &fileActions, &attributes, argv, envp)
+    guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+    return pid
+}
+
 /// Waits for a child of this process to exit without collecting it, so code under test can.
 func waitForExitWithoutCollecting(_ pid: pid_t) {
     var info = siginfo_t()
     while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) == -1 && errno == EINTR {}
 }
 
-/// Kills and collects a child of this process.
-func killAndCollect(_ pid: pid_t) {
+/// Kills a child of this process, unless it has already exited, and collects it. Returns its status
+/// as `waitpid` gives it.
+@discardableResult
+func killAndCollect(_ pid: pid_t) -> Int32 {
     kill(pid, SIGKILL)
     var status: Int32 = 0
     while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+    return status
 }
