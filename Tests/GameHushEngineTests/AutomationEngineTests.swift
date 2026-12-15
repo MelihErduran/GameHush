@@ -68,6 +68,14 @@ private struct Harness {
         try await eventually("\(action.id) calls are \(names)", sourceLocation: sourceLocation) {
             action.callNames == names && action.isIdle
         }
+        await settle()
+    }
+
+    /// Returns once no action has a step in progress. The engine finishes a step, for example by
+    /// updating the record, a little after the call to the action has returned.
+    func settle() async {
+        // Changes nothing, but waits for every action.
+        await engine.setAutomationPaused(settings.isAutomationPaused())
     }
 
     func waitForSleepers(_ count: Int, sourceLocation: SourceLocation = #_sourceLocation) async throws {
@@ -811,11 +819,14 @@ private struct Harness {
             h.detector.send(.active(gameA))
             h.detector.send(.paused(gameA))
         }
-        h.detector.send(.active(gameA))
+        // Occurs nowhere else in the burst, so seeing it means the engine has seen all of it.
+        h.detector.send(.active(gameB))
         activateGate.open()
 
-        try await h.waitUntilApplied(h.quick, h.slow)
+        try await eventually("the whole burst seen") { await h.status().gameMode == .active(gameB) }
+        await h.settle()
         for action in [h.quick, h.slow] {
+            #expect(await h.status(of: action).isApplied)
             #expect(action.maxInFlight == 1)
             #expect(action.callNames.last == "activate")
             #expect(action.count("activate") == action.count("deactivate") + 1)
