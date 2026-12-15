@@ -6,7 +6,8 @@ struct MenuBarIcon: View {
 
     var body: some View {
         let presentation = model.presentation
-        // In the menu bar a Label shows only its image; the title becomes the accessibility label.
+        // The same label `MenuBarExtra(_:systemImage:)` makes, whose title Apple documents as the
+        // accessibility label. A view rather than that initializer, so that it follows the model.
         Label(presentation.accessibilityLabel, systemImage: presentation.icon.symbolName)
     }
 }
