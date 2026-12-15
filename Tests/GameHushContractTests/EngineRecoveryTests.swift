@@ -54,6 +54,10 @@ struct EngineRecoveryTests {
         let h = EngineHarness(disabled: [.shortcut, .scripts], automationPaused: true, leftover: .record(record))
         try await h.start()
 
+        // start() returns once the engine listens, and it listens only after the undo.
+        for id in h.ids {
+            #expect(h.world.entries.events.contains(.deactivateEnded(id, .succeeded)), "start() returned before undoing \(id)")
+        }
         let entries = try await h.waitFor("both undone and the file deleted") {
             $0.isUndone(.shortcut) && $0.isUndone(.scripts) && $0.lastWrite == .cleared
         }
@@ -62,6 +66,36 @@ struct EngineRecoveryTests {
             #expect(entries.deactivations(id).map(\.snapshot) == [record.actions[id]?.snapshot])
         }
         #expect(h.world.persisted == nil)
+        h.expectSafetyRulesHeld()
+    }
+
+    /// From the doc comment of `start()` on the integration branch: a leftover that could not
+    /// be undone does not hold it up, and is retried in the background.
+    @Test func aLeftoverThatCannotBeUndoneDoesNotHoldUpStartAndIsRetried() async throws {
+        let record = Self.leftover([.shortcut, .scripts])
+        // Disabled, so that the new game has no reason to touch the scripts.
+        let h = EngineHarness(disabled: [.scripts], leftover: .record(record))
+        h.scripts.configure { $0.deactivateFailures = .max }
+        try await h.start()
+
+        #expect(h.world.entries.events.contains(.deactivateEnded(.scripts, .failed)), "start() returned before trying")
+        h.send(.active(gameTwo))
+        try await h.waitUntilApplied(.shortcut)
+        #expect(h.world.persisted?.actions[.scripts]?.snapshot == record.actions[.scripts]?.snapshot, "the failed leftover left the record")
+
+        try await h.waitForTimer()
+        h.world.advanceToNextDeadline()
+        var entries = try await h.waitFor("a retry") { $0.deactivations(.scripts).count >= 2 }
+        #expect(entries.deactivations(.scripts).allSatisfy { $0.snapshot == record.actions[.scripts]?.snapshot })
+
+        h.scripts.configure { $0.deactivateFailures = 0 }
+        try await h.waitForTimer()
+        h.world.advanceToNextDeadline()
+        entries = try await h.waitFor("the leftover undone and removed from the record") {
+            $0.isUndone(.scripts) && $0.recordOnDisk?.actions[.scripts] == nil
+        }
+        #expect(entries.isApplied(.shortcut))
+        #expect(h.world.persisted?.actions[.shortcut]?.snapshot == h.shortcut.snapshot)
         h.expectSafetyRulesHeld()
     }
 
