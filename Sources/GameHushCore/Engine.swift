@@ -47,6 +47,8 @@ public struct EngineStatus: Hashable, Sendable {
 /// Everything the menu bar needs from the engine.
 public protocol AutomationControlling: Sendable {
     /// Undoes anything left over from an earlier run, then starts reacting to Game Mode.
+    /// Returns once the engine is listening. A leftover that could not be undone does not hold it
+    /// up: that is retried in the background. Call once.
     func start() async
     /// Yields the current status right away, then every change. Supports several consumers.
     func statusUpdates() async -> AsyncStream<EngineStatus>
@@ -56,6 +58,7 @@ public protocol AutomationControlling: Sendable {
     /// Undoes every action, including ones with no saved state, and holds until the next game.
     func restoreEverything() async
     /// Stops reacting and undoes everything. Returns once restoring has finished or failed.
+    /// Call it after `start()` has returned.
     func shutdown() async
 }
 
