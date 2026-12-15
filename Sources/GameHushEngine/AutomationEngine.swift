@@ -10,9 +10,9 @@ import GameHushCore
 ///   Workers of different actions are independent, so a slow script never delays the shortcut.
 /// - Every change to the session record is made and saved within one synchronous stretch of the
 ///   actor, without an `await` in between, so concurrent workers cannot lose each other's updates.
-/// - Events (Game Mode, settings, timers) only update the wanted state and wake the workers. If an
-///   action stops being wanted while its `activate` runs, that call, which runs in a task of its
-///   own, is cancelled, and the worker undoes it next.
+/// - Events (Game Mode, settings, interruptions, timers) only update the wanted state and wake the
+///   workers. If an action stops being wanted while its `activate` runs, that call, which runs in a
+///   task of its own, is cancelled, and the worker undoes it next.
 public actor AutomationEngine: AutomationControlling {
     public static let defaultGracePeriod: Duration = .seconds(15)
     /// Waits before each new attempt to undo an action whose `deactivate` failed. The last repeats.
@@ -75,6 +75,12 @@ public actor AutomationEngine: AutomationControlling {
     public func start() async {
         guard !isStarted, !isStopped else { return }
         isStarted = true
+        for slot in slots {
+            let messages = slot.action.interruptions()
+            slot.interruptionListener = Task {
+                for await message in messages { self.interrupted(slot, message) }
+            }
+        }
         recoverLeftoverSession()
         publish()
         await settle(slots)
@@ -148,6 +154,7 @@ public actor AutomationEngine: AutomationControlling {
             listener = nil
             stopGraceTimer()
             for slot in slots {
+                slot.interruptionListener?.cancel()
                 cancelRetry(slot)
                 update(slot, because: .appTerminating, urgent: true)
             }
@@ -219,6 +226,20 @@ public actor AutomationEngine: AutomationControlling {
         guard !isStopped else { return }
         Log.engine.error("The Game Mode detector stopped reporting; treating Game Mode as off")
         receive(.inactive)
+    }
+
+    private func interrupted(_ slot: Slot, _ message: String) {
+        // Without a worker, "applied" means that an undo failed and waits for its retry.
+        let concernsCurrentChange = slot.isActivated || slot.isApplying || (slot.isApplied && slot.worker == nil)
+        guard !isStopped, concernsCurrentChange else {
+            Log.engine.info("Ignoring an interruption of \(slot.id, privacy: .public): \(message, privacy: .public)")
+            return
+        }
+        applyingFailed(slot, message)
+        // Undo it even if an `.active` makes it wanted again before the worker gets to it.
+        slot.isActivated = false
+        slot.isInterrupted = true
+        update(slot, because: .interrupted, urgent: true)
     }
 
     private func startGraceTimer() {
@@ -346,6 +367,7 @@ public actor AutomationEngine: AutomationControlling {
             return
         }
 
+        slot.isInterrupted = false
         let action = slot.action
         let context = ActionContext(game: gameMode.game, trigger: slot.trigger)
         Log.engine.info("Applying \(slot.id, privacy: .public) (\(context.trigger.rawValue, privacy: .public))")
@@ -359,9 +381,12 @@ public actor AutomationEngine: AutomationControlling {
 
         switch result {
         case .success:
-            slot.isActivated = true
             slot.isApplied = true
-            slot.applyError = nil
+            // After an interruption it has to be undone, even if it is wanted again by now.
+            if !slot.isInterrupted {
+                slot.isActivated = true
+                slot.applyError = nil
+            }
             Log.engine.notice("Applied \(slot.id, privacy: .public)")
         case .failure where wasCancelled:
             Log.engine.info("Stopped applying \(slot.id, privacy: .public): no longer wanted")
@@ -544,30 +569,34 @@ private final class Slot {
     /// What the menu shows: our change may be in place. Set by a successful `activate` or a
     /// leftover record, cleared by a successful undo.
     var isApplied = false
-    /// Why it is not applied. Outlives the undo that follows and the game, until the next
-    /// successful `activate` or until the user acts on it.
+    /// Why it is not applied: applying failed or was interrupted. Outlives the undo that follows and
+    /// the game, until the next successful `activate` or until the user acts on it.
     var applyError: String?
     /// Why it is still applied. Shown first, and cleared only by a successful undo.
     var undoError: String?
 
-    /// The last call that changed anything was a successful `activate`.
+    /// The last call that changed anything was a successful `activate`, and nothing has happened
+    /// since that calls for an undo first.
     var isActivated = false
     /// Between the start of `captureState` and the end of `activate`.
     var isApplying = false
     /// For undo requests that have no record: "Restore everything" and an unreadable leftover.
     var needsUndoWithoutSnapshot = false
-    /// Set after applying failed or found the change already in place. Also ends when the user
-    /// switches the action on.
+    /// Set after applying failed, was interrupted or found the change already in place. Also ends
+    /// when the user switches the action on.
     var isSkippedUntilNextActive = false
 
     /// The wanted state at the last update, and why it changed. Passed to the action.
     var target = false
     var trigger: ActionTrigger = .gameStarted
 
+    var interruptionListener: Task<Void, Never>?
     var worker: Task<Void, Never>?
     var waiters: [CheckedContinuation<Void, Never>] = []
     var activation: Task<Void, any Error>?
     var isActivationCancelled = false
+    /// The action reported since `activate` was last called that it cannot stay applied.
+    var isInterrupted = false
     var retry: Task<Void, Never>?
     var retryGeneration = 0
     var failedUndoCount = 0

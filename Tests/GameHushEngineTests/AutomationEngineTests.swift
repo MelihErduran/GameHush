@@ -374,6 +374,225 @@ private struct Harness {
         await h.engine.shutdown()
     }
 
+    // MARK: - Interruptions
+
+    @Test func anInterruptionUndoesAtOnceAndLastsUntilTheNextActive() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.quick.interrupt("guard lost")
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        try await h.waitUntilUndone(h.quick)
+        #expect(h.quick.calls.last == .deactivate(ActionContext(game: gameA, trigger: .interrupted), original))
+        #expect(await h.status(of: h.quick).lastError == "guard lost")
+        #expect(await h.status(of: h.slow).isApplied)
+
+        await h.engine.setAutomationPaused(true)
+        await h.engine.setAutomationPaused(false)
+        try await h.waitUntilApplied(h.slow)
+        #expect(h.quick.count("activate") == 1)
+
+        h.detector.send(.paused(gameA))
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.quick)
+        #expect(await h.status(of: h.quick).lastError == nil)
+        await h.engine.shutdown()
+    }
+
+    @Test func switchingOnAfterAnInterruptionTriesAgain() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.quick.interrupt("guard lost")
+        try await h.waitUntilUndone(h.quick)
+        await h.engine.setAction(h.quick.id, enabled: false)
+        #expect(await h.status(of: h.quick).lastError == nil)
+        await h.engine.setAction(h.quick.id, enabled: true)
+        #expect(await h.status(of: h.quick).isApplied)
+        await h.engine.shutdown()
+    }
+
+    @Test func anInterruptionAlsoUndoesWhatAPauseWouldKeep() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.detector.send(.paused(gameA))
+        try await h.waitUntilUndone(h.quick)
+        h.slow.interrupt("stopped")
+        try await h.waitUntilUndone(h.slow)
+        #expect(h.slow.calls.last == .deactivate(ActionContext(game: gameA, trigger: .interrupted), original))
+        #expect(await h.status(of: h.slow).lastError == "stopped")
+        await h.engine.shutdown()
+    }
+
+    @Test func anInterruptionDuringCaptureMeansNoActivation() async throws {
+        let h = Harness()
+        let gate = Gate()
+        h.quick.configure { $0.captureGate = gate }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await eventually("capture is running") { h.quick.callNames == ["capture"] }
+        h.quick.interrupt("guard lost")
+        try await eventually("message shown") { await h.status(of: h.quick).lastError == "guard lost" }
+        gate.open()
+        try await h.waitUntilApplied(h.slow)
+        try await letOtherTasksRun()
+        #expect(h.quick.callNames == ["capture"])
+        #expect(await h.status(of: h.quick).lastError == "guard lost")
+        await h.engine.shutdown()
+    }
+
+    @Test(arguments: [true, false])
+    func anInterruptionDuringActivateCancelsAndUndoesIt(honorsCancellation: Bool) async throws {
+        let h = Harness()
+        let gate = Gate()
+        h.quick.configure {
+            $0.activateGate = gate
+            $0.activateHonorsCancellation = honorsCancellation
+        }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await eventually("activate is running") { h.quick.callNames == ["capture", "activate"] }
+        h.quick.interrupt("guard lost")
+        try await eventually("message shown") { await h.status(of: h.quick).lastError == "guard lost" }
+        // Without cancellation, `activate` still succeeds. That must not count as a success.
+        if !honorsCancellation { gate.open() }
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        try await h.waitUntilUndone(h.quick)
+        #expect(h.quick.calls.last == .deactivate(ActionContext(game: gameA, trigger: .interrupted), original))
+        #expect(await h.status(of: h.quick).lastError == "guard lost")
+        #expect(h.store.record?.actions[h.quick.id] == nil)
+        #expect(h.quick.maxInFlight == 1)
+        await h.engine.shutdown()
+    }
+
+    /// The next `.active` allows applying again, but not keeping what was interrupted.
+    @Test func anInterruptedActivateIsUndoneEvenIfWantedAgainBeforeItReturns() async throws {
+        let h = Harness()
+        let gate = Gate()
+        h.quick.configure {
+            $0.activateGate = gate
+            $0.activateHonorsCancellation = false
+        }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await eventually("activate is running") { h.quick.callNames == ["capture", "activate"] }
+        h.quick.interrupt("guard lost")
+        try await eventually("message shown") { await h.status(of: h.quick).lastError == "guard lost" }
+        h.detector.send(.active(gameB))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameB) }
+        gate.open()
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate", "capture", "activate"])
+        try await h.waitUntilApplied(h.quick)
+        #expect(await h.status(of: h.quick).lastError == nil)
+        #expect(h.quick.maxInFlight == 1)
+        await h.engine.shutdown()
+    }
+
+    @Test func anInterruptionDuringAnUndoIsIgnored() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        let gate = Gate()
+        h.quick.configure { $0.deactivateGate = gate }
+        h.detector.send(.paused(gameA))
+        try await eventually("deactivate is running") { h.quick.callNames.last == "deactivate" }
+        h.quick.interrupt("guard lost")
+        h.detector.send(.active(gameA))
+        try await letOtherTasksRun()
+        #expect(await h.status(of: h.quick).lastError == nil)
+        gate.open()
+
+        // What is applied next is a new change, which the message was not about.
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate", "capture", "activate"])
+        try await h.waitUntilApplied(h.quick)
+        #expect(h.quick.maxInFlight == 1)
+        await h.engine.shutdown()
+    }
+
+    @Test func anInterruptionWhileNotAppliedIsIgnored() async throws {
+        let h = Harness()
+        await h.engine.start()
+        h.quick.interrupt("too early")
+        try await letOtherTasksRun()
+        #expect(h.quick.calls.isEmpty)
+        #expect(await h.status(of: h.quick).lastError == nil)
+
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.quick, h.slow)
+        h.quick.interrupt("too late")
+        try await letOtherTasksRun()
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate"])
+        #expect(await h.status(of: h.quick).lastError == nil)
+        await h.engine.shutdown()
+    }
+
+    @Test func theMessageOutlivesAFailingUndo() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.quick.configure { $0.deactivateFailures = 1 }
+        h.quick.interrupt("guard lost")
+        try await h.waitForSleepers(1)
+        #expect(await h.status(of: h.quick).lastError?.hasPrefix("Could not undo") == true)
+        #expect(await h.status(of: h.quick).isApplied)
+
+        h.clock.advance(by: .seconds(1))
+        try await h.waitUntilUndone(h.quick)
+        #expect(await h.status(of: h.quick).lastError == "guard lost")
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate", "deactivate"])
+        await h.engine.shutdown()
+    }
+
+    @Test func anInterruptionDoesNotWaitForTheRetryOfAFailedUndo() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.quick.configure { $0.deactivateFailures = 1 }
+        h.detector.send(.paused(gameA))
+        // The grace period and the retry.
+        try await h.waitForSleepers(2)
+        h.quick.interrupt("guard lost")
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate", "deactivate"])
+        try await h.waitUntilUndone(h.quick)
+        #expect(h.quick.calls.last == .deactivate(ActionContext(game: gameA, trigger: .interrupted), original))
+        try await h.waitForSleepers(1)
+        await h.engine.shutdown()
+    }
+
+    @Test func anInterruptionDuringShutdownChangesNothing() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        let gate = Gate()
+        h.quick.configure {
+            $0.deactivateGate = gate
+            $0.deactivateFailures = 100
+        }
+        let shutdown = Task { await h.engine.shutdown() }
+        try await eventually("deactivate is running") { h.quick.callNames.last == "deactivate" }
+        h.quick.interrupt("guard lost")
+        try await letOtherTasksRun()
+        gate.open()
+        await shutdown.value
+        h.quick.interrupt("guard lost again")
+        try await letOtherTasksRun()
+        #expect(h.quick.count("deactivate") == 1)
+        #expect(await h.status(of: h.quick).lastError?.hasPrefix("Could not undo") == true)
+        #expect(h.store.record?.actions[h.quick.id]?.snapshot == original)
+        #expect(h.clock.sleeperCount == 0)
+    }
+
+    @Test func shutdownDuringAnInterruptedUndoWaitsForIt() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        let gate = Gate()
+        h.quick.configure { $0.deactivateGate = gate }
+        h.quick.interrupt("guard lost")
+        try await eventually("deactivate is running") { h.quick.callNames.last == "deactivate" }
+        let shutdown = Task { await h.engine.shutdown() }
+        try await h.waitUntilUndone(h.slow)
+        gate.open()
+        await shutdown.value
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate"])
+        #expect(h.store.contents == .none)
+    }
+
     // MARK: - Overlap
 
     @Test func activateIsCancelledAndUndoneWhenNoLongerWanted() async throws {
@@ -630,7 +849,7 @@ private struct Harness {
         #expect(h.slow.calls.isEmpty)
         #expect(h.store.contents == .none)
         try await eventually("listening") { h.events.all.contains("detector states") }
-        #expect(h.events.all == ["quick deactivate", "detector states"])
+        #expect(h.events.all == ["quick interruptions", "slow interruptions", "quick deactivate", "detector states"])
         await h.engine.shutdown()
     }
 
