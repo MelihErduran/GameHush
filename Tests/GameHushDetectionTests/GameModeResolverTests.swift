@@ -8,6 +8,7 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
 private let otherGame = GameIdentity(bundleIdentifier: "com.example.other", name: "Other", processIdentifier: 102)
 private let java = GameIdentity(bundleIdentifier: nil, name: "java", processIdentifier: 103)
 private let finder = GameIdentity(bundleIdentifier: "com.apple.finder", name: "Finder", processIdentifier: 104)
+private let browser = GameIdentity(bundleIdentifier: "com.example.browser", name: "Browser", processIdentifier: 105)
 private let gameHush = GameIdentity(bundleIdentifier: AppInfo.bundleIdentifier, name: "GameHush", processIdentifier: ownPID)
 
 /// A pretend Mac: what gamepolicyd reports, which app is in front and which processes exist.
@@ -20,6 +21,8 @@ private struct FakeMac {
     /// Processes with a window covering a whole screen.
     var covering: Set<Int32> = []
     private(set) var windowChecks = 0
+    /// Milliseconds until the second look, counted as the live detector does. Nil while none is due.
+    private(set) var secondLookDue: Int?
 
     /// gamepolicyd posts a state, possibly the same one again.
     mutating func post(_ state: UInt64) -> GameModeState? {
@@ -30,6 +33,26 @@ private struct FakeMac {
     /// A read without a notification from gamepolicyd: start, wake, the timer or `refresh()`.
     mutating func recheck() -> GameModeState? {
         read(.other)
+    }
+
+    /// An app comes to the front and NSWorkspace says so.
+    mutating func switchTo(_ app: GameIdentity?) -> GameModeState? {
+        if let app {
+            running.insert(app.processIdentifier)
+        }
+        frontmost = app
+        return read(.appSwitch)
+    }
+
+    /// Lets time pass and returns what the second look reports, if it comes due.
+    mutating func wait(_ milliseconds: Int) -> GameModeState? {
+        guard let due = secondLookDue else { return nil }
+        guard due <= milliseconds else {
+            secondLookDue = due - milliseconds
+            return nil
+        }
+        secondLookDue = nil
+        return read(.secondLook)
     }
 
     mutating func launch(_ app: GameIdentity) {
@@ -51,7 +74,14 @@ private struct FakeMac {
         let alive = running
         let covers = covering
         var checks = 0
-        defer { windowChecks += checks }
+        defer {
+            windowChecks += checks
+            if !resolver.awaitsSecondLook {
+                secondLookDue = nil
+            } else if secondLookDue == nil || trigger.restartsSecondLook {
+                secondLookDue = 1000
+            }
+        }
         return resolver.update(
             PolicyState(notifyState: notifyState),
             trigger: trigger,
@@ -135,11 +165,87 @@ struct GameModeResolverTests {
         #expect(mac.recheck() == .active(game))
     }
 
+    @Test func anOnThatWasOnlyReadEndsWhenTheAppInFrontNoLongerCoversAScreen() {
+        var mac = FakeMac()
+        mac.launch(browser)
+        mac.covering = [browser.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(browser))
+        mac.covering = []
+        #expect(mac.recheck() == .inactive, "the browser left full screen but is still running")
+        #expect(mac.resolver.needsPolling == false)
+        #expect(mac.secondLookDue == nil)
+    }
+
+    @Test(arguments: [finder, otherGame, gameHush, nil])
+    func anOnThatWasOnlyReadEndsWhenTheAppCoveringTheScreenIsNotInFront(next: GameIdentity?) {
+        var mac = FakeMac()
+        mac.launch(browser)
+        mac.covering = [browser.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(browser))
+        #expect(mac.switchTo(next) == .inactive)
+        #expect(mac.switchTo(browser) == .active(browser))
+    }
+
+    @Test func anOnThatWasOnlyReadFollowsTheAppCoveringTheScreen() {
+        var mac = FakeMac()
+        mac.launch(browser)
+        mac.covering = [browser.processIdentifier, game.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(browser))
+        #expect(mac.switchTo(game) == .active(game))
+        #expect(mac.exit(game) == .inactive)
+        #expect(mac.switchTo(browser) == nil, "the exit shows that the reading is stale")
+    }
+
+    @Test func aPostedOnMakesASessionThatNeedsNoWindow() {
+        var mac = FakeMac()
+        mac.launch(game)
+        mac.covering = [game.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(game))
+        #expect(mac.post(1) == nil)
+        mac.covering = []
+        #expect(mac.recheck() == nil)
+        #expect(mac.wait(1000) == nil)
+        #expect(mac.recheck() == nil)
+    }
+
+    @Test func aPauseAfterAnOnThatWasOnlyReadStaysAPause() {
+        var mac = FakeMac()
+        mac.launch(game)
+        mac.covering = [game.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(game))
+        #expect(mac.post(2) == .paused(game))
+        mac.covering = []
+        #expect(mac.switchTo(finder) == nil)
+        #expect(mac.recheck() == nil)
+        mac.frontmost = game
+        #expect(mac.post(1) == .active(game))
+        #expect(mac.exit(game) == .inactive)
+    }
+
+    @Test func theAppSwitchMayBeReadBeforeThePauseThatFollowsIt() {
+        var mac = FakeMac()
+        mac.launch(game)
+        mac.covering = [game.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(game))
+        #expect(mac.switchTo(finder) == .inactive)
+        #expect(mac.post(2) == .paused(nil))
+        #expect(mac.switchTo(game) == nil)
+        #expect(mac.post(1) == .active(game))
+    }
+
     @Test func aPostedOnNeedsNoWindowCheck() {
         var mac = FakeMac()
         _ = mac.recheck()
         mac.launch(game)
         #expect(mac.post(1) == .active(game))
+        #expect(mac.wait(1000) == nil)
+        #expect(mac.recheck() == nil)
         #expect(mac.windowChecks == 0)
     }
 
@@ -301,7 +407,185 @@ struct GameModeResolverTests {
         #expect(mac.resolver.current == .inactive)
     }
 
+    static let partsOfTheSystem = [
+        "com.apple.finder", "com.apple.dock", "com.apple.loginwindow", "com.apple.Spotlight",
+        "com.apple.controlcenter", "com.apple.notificationcenterui", "com.apple.systemuiserver",
+        "com.apple.ScreenSaver.Engine",
+    ]
+
+    @Test(arguments: partsOfTheSystem)
+    func aPartOfTheSystemIsNeverTheGame(bundleIdentifier: String) {
+        let system = GameIdentity(bundleIdentifier: bundleIdentifier, name: "System", processIdentifier: 300)
+        var mac = FakeMac()
+        mac.covering = [system.processIdentifier]
+        mac.notifyState = 1
+        #expect(mac.switchTo(system) == .inactive)
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .inactive)
+
+        mac = playing()
+        #expect(mac.post(2) == .paused(game))
+        #expect(mac.switchTo(system) == nil)
+        #expect(mac.post(1) == .active(game), "the known game keeps its name")
+        #expect(mac.switchTo(game) == nil)
+        #expect(mac.wait(1000) == nil)
+    }
+
+    // MARK: The second look
+
+    @Test(arguments: [finder, gameHush, nil])
+    func aPostedOnWithNoUsableAppEndsAtTheSecondLook(inFront front: GameIdentity?) {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.frontmost = front
+        #expect(mac.post(1) == .active(nil), "reported at once")
+        #expect(mac.wait(999) == nil)
+        #expect(mac.wait(1) == .inactive)
+        #expect(mac.resolver.needsPolling == false)
+        #expect(mac.secondLookDue == nil)
+
+        #expect(mac.switchTo(browser) == nil, "the leftover reading is not trusted")
+        #expect(mac.switchTo(game) == nil)
+        #expect(mac.post(1) == .active(game))
+    }
+
+    @Test(arguments: [game, java])
+    func theSecondLookNamesAGameThatWasNotInFrontYet(app: GameIdentity) {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.switchTo(app) == nil)
+        #expect(mac.wait(1000) == .active(app))
+        #expect(mac.secondLookDue == nil, "it looks only once")
+        #expect(mac.exit(app) == .inactive)
+    }
+
+    @Test(arguments: [game, java])
+    func theSecondLookReplacesAnAppThatWasOnlyInFrontAtThatMoment(app: GameIdentity) {
+        var mac = FakeMac()
+        _ = mac.switchTo(browser)
+        mac.running.insert(app.processIdentifier)
+        #expect(mac.post(1) == .active(browser))
+        #expect(mac.switchTo(app) == nil)
+        #expect(mac.wait(1000) == .active(app))
+        #expect(mac.exit(app) == .inactive, "the browser is still running")
+    }
+
+    /// Nothing that can be taken for the game is in front a second after "on", so "on" is not believed.
+    @Test func aKnownGameDoesNotKeepAnOnAliveWithoutAUsableAppInFront() {
+        var mac = playing()
+        #expect(mac.wait(1000) == nil)
+        mac.frontmost = finder
+        #expect(mac.post(1) == nil)
+        #expect(mac.wait(1000) == .inactive)
+    }
+
+    /// The order in which the player comes to the game and gamepolicyd posts "on".
+    @Test(arguments: [true, false], [game, java])
+    func comingToTheGameIsActiveAtOnceInEitherOrder(switchFirst: Bool, app: GameIdentity) {
+        var mac = playing(app)
+        #expect(mac.wait(1000) == nil)
+        #expect(mac.switchTo(finder) == nil)
+        #expect(mac.post(2) == .paused(app))
+        if switchFirst {
+            #expect(mac.switchTo(app) == nil)
+            #expect(mac.post(1) == .active(app))
+        } else {
+            #expect(mac.post(1) == .active(app))
+            #expect(mac.switchTo(app) == nil)
+        }
+        #expect(mac.wait(1000) == nil)
+    }
+
+    /// The player leaves so soon before the second look that gamepolicyd has not posted the pause yet.
+    @Test(arguments: [0, 500, 980], [browser, finder])
+    func leavingWithinTheSecondKeepsTheGame(after delay: Int, next: GameIdentity) {
+        var mac = playing()
+        #expect(mac.wait(delay) == nil)
+        #expect(mac.switchTo(next) == nil)
+        #expect(mac.wait(50) == nil)
+        #expect(mac.post(2) == .paused(game))
+        #expect(mac.secondLookDue == nil)
+        #expect(mac.exit(game) == .inactive)
+    }
+
+    @Test func aPauseReadBeforeTheAppSwitchCallsOffTheSecondLook() {
+        var mac = playing()
+        #expect(mac.wait(500) == nil)
+        #expect(mac.post(2) == .paused(game))
+        #expect(mac.switchTo(browser) == nil)
+        #expect(mac.secondLookDue == nil)
+        #expect(mac.wait(1000) == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func anOffWithinTheSecondCallsOffTheSecondLook(switchFirst: Bool) {
+        var mac = playing()
+        if switchFirst {
+            #expect(mac.switchTo(browser) == nil)
+            #expect(mac.post(0) == .inactive)
+        } else {
+            #expect(mac.post(0) == .inactive)
+            #expect(mac.switchTo(browser) == nil)
+        }
+        #expect(mac.secondLookDue == nil)
+        #expect(mac.wait(1000) == nil)
+    }
+
+    @Test func anotherOnWithinTheSecondStartsTheWaitAgain() {
+        var mac = FakeMac()
+        _ = mac.switchTo(browser)
+        #expect(mac.post(1) == .active(browser))
+        #expect(mac.wait(900) == nil)
+        mac.launch(game)
+        #expect(mac.post(1) == .active(game), "the new post names the game at once")
+        #expect(mac.secondLookDue == 1000)
+        #expect(mac.wait(1000) == nil)
+    }
+
+    @Test func aPauseAndAnotherOnWithinTheSecondStartTheWaitAgain() {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(400) == nil)
+        #expect(mac.post(2) == .paused(nil))
+        #expect(mac.secondLookDue == nil)
+        mac.notifyState = 1
+        #expect(mac.recheck() == .active(nil), "read before the notification is delivered")
+        #expect(mac.secondLookDue == 1000, "still not looked at a second time")
+        #expect(mac.post(1) == nil)
+        #expect(mac.wait(1000) == .inactive)
+    }
+
+    /// A game that crashes at once leaves the launcher in front. gamepolicyd may miss the "off".
+    @Test(arguments: [true, false])
+    func theAppBehindAGameThatQuitWithinTheSecondIsNotTheGame(exitNoticed: Bool) {
+        var mac = playing()
+        mac.running.insert(browser.processIdentifier)
+        mac.running.remove(game.processIdentifier)
+        mac.frontmost = browser
+        if exitNoticed {
+            #expect(mac.recheck() == .inactive)
+            #expect(mac.secondLookDue == nil)
+            #expect(mac.wait(1000) == nil)
+        } else {
+            #expect(mac.wait(1000) == .inactive)
+        }
+        #expect(mac.recheck() == nil)
+    }
+
     // MARK: Several games
+
+    @Test func theNextGamesOnMayArriveBeforeItIsInFront() {
+        var mac = playing()
+        #expect(mac.wait(1000) == nil)
+        mac.running.insert(otherGame.processIdentifier)
+        #expect(mac.post(1) == nil)
+        #expect(mac.switchTo(otherGame) == nil)
+        #expect(mac.wait(1000) == .active(otherGame))
+        #expect(mac.exit(game) == nil)
+        #expect(mac.exit(otherGame) == .inactive)
+    }
 
     @Test func switchingStraightToAnotherGameNamesTheNewOne() {
         var mac = playing()

@@ -77,6 +77,8 @@ final class LiveObservation {
     static let notificationName = "com.apple.system.game_mode_status_changed"
     /// Only a fallback: notifications and app terminations cover the usual cases.
     static let pollInterval = Duration.seconds(10)
+    /// Well past the 50 ms or so by which gamepolicyd and NSWorkspace can disagree.
+    static let secondLookDelay = Duration.seconds(1)
 
     private let continuation: AsyncStream<GameModeState>.Continuation
     private let probe: SystemProbe
@@ -87,6 +89,7 @@ final class LiveObservation {
     private var token: Int32?
     private var workspaceObservers: [any NSObjectProtocol] = []
     private var pollTask: Task<Void, Never>?
+    private var secondLookTask: Task<Void, Never>?
     private(set) var isStopped = false
 
     nonisolated init(continuation: AsyncStream<GameModeState>.Continuation, probe: SystemProbe = .live) {
@@ -136,6 +139,8 @@ final class LiveObservation {
         workspaceObservers = []
         pollTask?.cancel()
         pollTask = nil
+        secondLookTask?.cancel()
+        secondLookTask = nil
         Log.detector.debug("Stopped observing Game Mode")
     }
 
@@ -155,10 +160,13 @@ final class LiveObservation {
             isRunning: probe.isRunning
         )
         if let state {
-            Log.detector.notice("Game Mode is now \(state.logDescription, privacy: .public)")
+            Log.detector.notice(
+                "Game Mode is now \(state.logDescription, privacy: .public), gamepolicyd reports \(String(describing: policy), privacy: .public)"
+            )
             continuation.yield(state)
         }
         updatePolling()
+        updateSecondLook(after: trigger)
     }
 
     static func notifyState(_ token: Int32?) -> UInt64? {
@@ -188,6 +196,21 @@ final class LiveObservation {
                     guard let self else { return }
                     recheck(.other)
                 }
+            }
+        }
+    }
+
+    private func updateSecondLook(after trigger: ReadTrigger) {
+        if !resolver.awaitsSecondLook {
+            secondLookTask?.cancel()
+            secondLookTask = nil
+        } else if secondLookTask == nil || trigger.restartsSecondLook {
+            secondLookTask?.cancel()
+            secondLookTask = Task { [weak self, sleep = probe.sleep] in
+                try? await sleep(Self.secondLookDelay)
+                // It may have been called off just after the wait ended.
+                guard !Task.isCancelled else { return }
+                self?.recheck(.secondLook)
             }
         }
     }
