@@ -5,6 +5,10 @@ import Testing
 
 /// Runs the real preference reader against a throwaway domain, written by `/usr/bin/defaults` in
 /// another process the way System Settings would. The real shortcut domain is never touched.
+///
+/// The domain is a named one, served by cfprefsd like `com.apple.symbolichotkeys`. A domain given as
+/// a file path would not do: CFPreferences caches those differently, and the freshness test fails
+/// with one even though it passes for named domains.
 @Suite struct SymbolicHotKeyPreferencesTests {
     private let domain = "io.github.meliherduran.GameHush.tests.\(UUID().uuidString)"
     private var preferences: SymbolicHotKeyPreferences { SymbolicHotKeyPreferences(domain: domain) }
@@ -15,21 +19,25 @@ import Testing
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appending(path: "domain.plist")
         try PropertyListSerialization.data(fromPropertyList: contents, format: .xml, options: 0).write(to: file)
-        try runDefaults(["import", domain, file.path])
+        #expect(try runDefaults(["import", domain, file.path]) == 0)
     }
 
-    private func runDefaults(_ arguments: [String]) throws {
+    private func runDefaults(_ arguments: [String]) throws -> Int32 {
         let process = Process()
         process.executableURL = URL(filePath: "/usr/bin/defaults")
         process.arguments = arguments
         process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
-        #expect(process.terminationStatus == 0, "defaults \(arguments.joined(separator: " "))")
+        return process.terminationStatus
     }
 
     private func withThrowawayDomain(_ body: () throws -> Void) throws {
-        defer { try? runDefaults(["delete", domain]) }
+        defer {
+            _ = try? runDefaults(["delete", domain])
+            // `defaults delete` leaves an empty file behind.
+            try? FileManager.default.removeItem(at: URL.libraryDirectory.appending(path: "Preferences/\(domain).plist"))
+        }
         try body()
     }
 
