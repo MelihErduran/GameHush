@@ -1,8 +1,52 @@
+import Foundation
 import GameHushCore
 
 /// Keeps every action in line with Game Mode, the user's settings and the saved session.
+///
+/// How the work is arranged:
+/// - Each action has at most one worker task, which moves the action one step at a time (apply or
+///   undo) towards what is wanted at that moment, and looks again after every step. That is what
+///   keeps calls to one action from overlapping while letting the latest wanted state win.
+///   Workers of different actions are independent, so a slow script never delays the shortcut.
+/// - Every change to the session record is made and saved within one synchronous stretch of the
+///   actor, without an `await` in between, so concurrent workers cannot lose each other's updates.
+/// - Events (Game Mode, settings, timers) only update the wanted state and wake the workers. If an
+///   action stops being wanted while its `activate` runs, that call, which runs in a task of its
+///   own, is cancelled, and the worker undoes it next.
 public actor AutomationEngine: AutomationControlling {
     public static let defaultGracePeriod: Duration = .seconds(15)
+    /// Waits before each new attempt to undo an action whose `deactivate` failed. The last repeats.
+    static let undoRetryDelays: [Duration] = [.seconds(1), .seconds(5), .seconds(30), .seconds(60)]
+
+    private let detector: any GameModeDetector
+    private let store: any SessionStoring
+    private let settings: any SettingsStoring
+    private let gracePeriod: Duration
+    private let clock: any Clock<Duration>
+    /// In menu order.
+    private let slots: [Slot]
+
+    private var gameMode: GameModeState = .inactive
+    private var isAutomationPaused: Bool
+    private var isHeld = false
+    private var isGracePeriodOver = false
+    private var graceTimer: Task<Void, Never>?
+    private var isStarted = false
+    private var isStopped = false
+    private var listener: Task<Void, Never>?
+
+    /// What is on disk, as far as this process knows. Nil when there is no file.
+    private var record: SessionRecord?
+    /// Actions still to be undone because the session file found at start was unreadable.
+    /// Until they are, that file stays as it is, so that the guard and the next launch still see
+    /// it, and nothing new can be saved or applied.
+    private var unreadableLeftover: Set<ActionID> = []
+
+    private var statusContinuations: [Int: AsyncStream<EngineStatus>.Continuation] = [:]
+    private var nextContinuationKey = 0
+    private var publishedStatus: EngineStatus?
+    /// Tells the current grace timer from one that was replaced after it fired.
+    private var graceGeneration = 0
 
     /// - Parameters:
     ///   - actions: In menu order. Must have unique ids.
@@ -15,13 +59,517 @@ public actor AutomationEngine: AutomationControlling {
         settings: any SettingsStoring,
         gracePeriod: Duration = AutomationEngine.defaultGracePeriod,
         clock: any Clock<Duration> = ContinuousClock()
-    ) {}
+    ) {
+        precondition(Set(actions.map(\.descriptor.id)).count == actions.count, "Action ids must be unique")
+        self.detector = detector
+        self.store = store
+        self.settings = settings
+        self.gracePeriod = gracePeriod
+        self.clock = clock
+        self.slots = actions.map { Slot(action: $0, isEnabled: settings.isActionEnabled($0.descriptor.id)) }
+        self.isAutomationPaused = settings.isAutomationPaused()
+    }
 
-    // STUB: owned by the engine branch.
-    public func start() async {}
-    public func statusUpdates() async -> AsyncStream<EngineStatus> { AsyncStream { $0.yield(EngineStatus()) } }
-    public func setAction(_ id: ActionID, enabled: Bool) async {}
-    public func setAutomationPaused(_ paused: Bool) async {}
-    public func restoreEverything() async {}
-    public func shutdown() async {}
+    // MARK: - AutomationControlling
+
+    public func start() async {
+        guard !isStarted, !isStopped else { return }
+        isStarted = true
+        recoverLeftoverSession()
+        publish()
+        await settle(slots)
+        guard !isStopped else { return }
+
+        let states = detector.states()
+        listener = Task {
+            for await state in states {
+                self.receive(state)
+            }
+            self.detectorFinished()
+        }
+    }
+
+    public func statusUpdates() async -> AsyncStream<EngineStatus> {
+        let (stream, continuation) = AsyncStream.makeStream(of: EngineStatus.self)
+        let key = nextContinuationKey
+        nextContinuationKey += 1
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeStatusContinuation(key) }
+        }
+        // Brings `publishedStatus` up to date first, so the next change is the next thing sent.
+        publish()
+        continuation.yield(publishedStatus ?? currentStatus())
+        statusContinuations[key] = continuation
+        return stream
+    }
+
+    /// Returns once the action has reached the new wanted state or failed to.
+    public func setAction(_ id: ActionID, enabled: Bool) async {
+        guard let slot = lookUp(id) else {
+            Log.engine.error("setAction: unknown action \(id, privacy: .public)")
+            return
+        }
+        settings.setAction(id, enabled: enabled)
+        slot.isEnabled = enabled
+        update(slot, because: .actionToggled)
+        publish()
+        await settle([slot])
+    }
+
+    /// Returns once every action has reached the new wanted state or failed to.
+    public func setAutomationPaused(_ paused: Bool) async {
+        settings.setAutomationPaused(paused)
+        isAutomationPaused = paused
+        updateAll(because: .automationToggled)
+        publish()
+        await settle(slots)
+    }
+
+    public func restoreEverything() async {
+        guard !isStopped else { return }
+        if gameMode != .inactive { isHeld = true }
+        Log.engine.notice("Restoring everything (held until the game ends: \(self.isHeld, privacy: .public))")
+        for slot in slots {
+            if undoNeeded(slot) == nil { slot.needsUndoWithoutSnapshot = true }
+            update(slot, because: .manualRestore, urgent: true)
+        }
+        publish()
+        await settle(slots)
+    }
+
+    public func shutdown() async {
+        if !isStopped {
+            isStopped = true
+            Log.engine.notice("Shutting down")
+            listener?.cancel()
+            listener = nil
+            stopGraceTimer()
+            for slot in slots {
+                cancelRetry(slot)
+                update(slot, because: .appTerminating, urgent: true)
+            }
+            publish()
+        }
+        await settle(slots)
+    }
+
+    // MARK: - Events
+
+    private func recoverLeftoverSession() {
+        switch store.load() {
+        case .none:
+            return
+        case .record(var leftover):
+            Log.engine.notice("Found a session from an earlier run; restoring it")
+            let unknown = leftover.actions.keys.filter { lookUp($0) == nil }
+            for id in unknown {
+                Log.engine.error("Dropping unknown action \(id, privacy: .public) from the leftover session")
+                leftover.actions[id] = nil
+            }
+            if leftover.actions.isEmpty || !unknown.isEmpty {
+                do {
+                    if leftover.actions.isEmpty { try store.clear() } else { try store.save(leftover) }
+                } catch {
+                    Log.engine.error("Could not rewrite the leftover session: \(describe(error), privacy: .public)")
+                }
+            }
+            guard !leftover.actions.isEmpty else { return }
+            record = leftover
+            for slot in slots where leftover.actions[slot.id] != nil {
+                slot.isApplied = true
+                update(slot, because: .crashRecovery, urgent: true)
+            }
+        case .unreadable(let reason):
+            Log.engine.error("The leftover session file is unreadable (\(reason, privacy: .public)); undoing every action without saved state")
+            unreadableLeftover = Set(slots.map(\.id))
+            for slot in slots {
+                slot.needsUndoWithoutSnapshot = true
+                update(slot, because: .crashRecovery, urgent: true)
+            }
+        }
+    }
+
+    private func receive(_ state: GameModeState) {
+        guard state != gameMode else { return }
+        let previous = gameMode
+        gameMode = state
+        let trigger: ActionTrigger
+        switch state {
+        case .active:
+            stopGraceTimer()
+            for slot in slots { slot.isSkippedUntilNextActive = false }
+            trigger = .gameStarted
+        case .paused:
+            if case .paused = previous {} else { startGraceTimer() }
+            trigger = .gamePaused
+        case .inactive:
+            stopGraceTimer()
+            isHeld = false
+            trigger = .gameEnded
+        }
+        Log.engine.info("Game Mode is now \(state.logName, privacy: .public)")
+        updateAll(because: trigger)
+        publish()
+    }
+
+    private func detectorFinished() {
+        guard !isStopped else { return }
+        Log.engine.error("The Game Mode detector stopped reporting; treating Game Mode as off")
+        receive(.inactive)
+    }
+
+    private func startGraceTimer() {
+        stopGraceTimer()
+        graceGeneration += 1
+        let generation = graceGeneration
+        let (clock, gracePeriod) = (clock, gracePeriod)
+        graceTimer = Task {
+            do { try await clock.sleep(for: gracePeriod) } catch { return }
+            self.gracePeriodEnded(generation)
+        }
+    }
+
+    private func stopGraceTimer() {
+        graceTimer?.cancel()
+        graceTimer = nil
+        isGracePeriodOver = false
+    }
+
+    private func gracePeriodEnded(_ generation: Int) {
+        guard generation == graceGeneration, graceTimer != nil, case .paused = gameMode else { return }
+        graceTimer = nil
+        isGracePeriodOver = true
+        Log.engine.info("Pause outlasted the grace period")
+        updateAll(because: .gamePaused)
+        publish()
+    }
+
+    // MARK: - Wanted state
+
+    private func isWanted(_ slot: Slot) -> Bool {
+        guard !isStopped, !isAutomationPaused, !isHeld, slot.isEnabled, !slot.isSkippedUntilNextActive else {
+            return false
+        }
+        switch gameMode {
+        case .active:
+            return true
+        case .paused:
+            // A pause never applies anything new, but may keep what is applied or being applied.
+            return slot.action.descriptor.pauseBehavior == .undoAfterGracePeriod
+                && !isGracePeriodOver
+                && (slot.isActivated || slot.isApplying)
+        case .inactive:
+            return false
+        }
+    }
+
+    private func undoNeeded(_ slot: Slot) -> Undo? {
+        if let entry = record?.actions[slot.id] { return .snapshot(entry.snapshot) }
+        return slot.needsUndoWithoutSnapshot ? .withoutSnapshot : nil
+    }
+
+    private func updateAll(because trigger: ActionTrigger) {
+        for slot in slots { update(slot, because: trigger) }
+    }
+
+    /// Wakes the action's worker if its wanted state calls for work.
+    /// - Parameter urgent: Undo now even if a retry is scheduled for later.
+    private func update(_ slot: Slot, because trigger: ActionTrigger?, urgent: Bool = false) {
+        let wanted = isWanted(slot)
+        let becameWanted = wanted && !slot.target
+        if let trigger, urgent || wanted != slot.target { slot.trigger = trigger }
+        slot.target = wanted
+
+        if slot.worker != nil {
+            // The worker looks again after its current step. Only `activate` is worth interrupting.
+            if !wanted, let activation = slot.activation, !slot.isActivationCancelled {
+                slot.isActivationCancelled = true
+                activation.cancel()
+            }
+            return
+        }
+        let hasWork = wanted ? !slot.isActivated : undoNeeded(slot) != nil
+        guard hasWork else { return }
+        if slot.retry != nil, !(urgent || becameWanted) { return }
+        cancelRetry(slot)
+        slot.worker = Task { await self.runWorker(slot) }
+    }
+
+    // MARK: - Worker
+
+    private func runWorker(_ slot: Slot) async {
+        while true {
+            let wanted = isWanted(slot)
+            if wanted, slot.isActivated { break }
+            if wanted, undoNeeded(slot) == nil {
+                await apply(slot)
+            } else if undoNeeded(slot) != nil {
+                // Also when wanted: after a cancelled `activate` or a failed undo, the protocol only
+                // promises that `deactivate` is safe, so that comes before applying again.
+                guard await undo(slot) else { break }
+            } else {
+                break
+            }
+        }
+        slot.worker = nil
+        let waiters = slot.waiters
+        slot.waiters = []
+        for waiter in waiters { waiter.resume() }
+        publish()
+    }
+
+    private func apply(_ slot: Slot) async {
+        slot.isApplying = true
+        defer { slot.isApplying = false }
+
+        let snapshot: ActionSnapshot?
+        do {
+            snapshot = try await slot.action.captureState()
+        } catch {
+            fail(slot, "Could not read the current state: \(describe(error))", applying: true)
+            return
+        }
+        guard let snapshot else {
+            Log.engine.info("\(slot.id, privacy: .public) is already in place; leaving it alone")
+            slot.isSkippedUntilNextActive = true
+            return
+        }
+        // Nothing has changed yet, so if it is no longer wanted, stopping here is enough.
+        guard isWanted(slot) else { return }
+        do {
+            try saveEntry(for: slot, snapshot: snapshot)
+        } catch {
+            fail(slot, "Could not save the session file: \(describe(error))", applying: true)
+            return
+        }
+
+        let action = slot.action
+        let context = ActionContext(game: gameMode.game, trigger: slot.trigger)
+        Log.engine.info("Applying \(slot.id, privacy: .public) (\(context.trigger.rawValue, privacy: .public))")
+        // A task of its own, so that cancelling it does not cancel the worker's undo that follows.
+        let activation = Task { try await action.activate(context) }
+        slot.activation = activation
+        let result = await activation.result
+        slot.activation = nil
+        let wasCancelled = slot.isActivationCancelled
+        slot.isActivationCancelled = false
+
+        switch result {
+        case .success:
+            slot.isActivated = true
+            slot.isApplied = true
+            slot.lastError = nil
+            Log.engine.info("Applied \(slot.id, privacy: .public)")
+        case .failure where wasCancelled:
+            Log.engine.info("Stopped applying \(slot.id, privacy: .public): no longer wanted")
+        case .failure(let error):
+            fail(slot, "Could not apply: \(describe(error))", applying: true)
+        }
+        publish()
+    }
+
+    /// Returns false if the action still needs undoing; a retry is then scheduled.
+    private func undo(_ slot: Slot) async -> Bool {
+        guard let undo = undoNeeded(slot) else { return true }
+        slot.isActivated = false
+        let context = ActionContext(game: record?.game ?? gameMode.game, trigger: slot.trigger)
+        Log.engine.info(
+            "Undoing \(slot.id, privacy: .public) (\(context.trigger.rawValue, privacy: .public), saved state: \(undo.snapshot != nil, privacy: .public))"
+        )
+        do {
+            try await slot.action.deactivate(context, restoring: undo.snapshot)
+        } catch {
+            fail(slot, "Could not undo: \(describe(error))", applying: false)
+            scheduleRetry(slot)
+            return false
+        }
+        do {
+            try forgetUndo(of: slot, undo)
+        } catch {
+            // Undone, but the file still lists it. Doing both again later is safe.
+            fail(slot, "Could not update the session file: \(describe(error))", applying: false)
+            scheduleRetry(slot)
+            return false
+        }
+        slot.isApplied = false
+        slot.failedUndoCount = 0
+        if !slot.isLastErrorFromApplying { slot.lastError = nil }
+        Log.engine.info("Undid \(slot.id, privacy: .public)")
+        publish()
+        return true
+    }
+
+    private func fail(_ slot: Slot, _ message: String, applying: Bool) {
+        Log.engine.error("\(slot.id, privacy: .public): \(message, privacy: .public)")
+        slot.lastError = message
+        slot.isLastErrorFromApplying = applying
+        // Not again until the next `.active`, so a broken action is not retried in a loop.
+        if applying { slot.isSkippedUntilNextActive = true }
+        publish()
+    }
+
+    private func scheduleRetry(_ slot: Slot) {
+        guard !isStopped else { return }
+        let delays = Self.undoRetryDelays
+        let delay = delays[min(slot.failedUndoCount, delays.count - 1)]
+        slot.failedUndoCount += 1
+        slot.retryGeneration += 1
+        let generation = slot.retryGeneration
+        let clock = clock
+        slot.retry = Task {
+            do { try await clock.sleep(for: delay) } catch { return }
+            self.retryDue(slot, generation)
+        }
+    }
+
+    private func retryDue(_ slot: Slot, _ generation: Int) {
+        guard slot.retryGeneration == generation, slot.retry != nil, !isStopped else { return }
+        slot.retry = nil
+        update(slot, because: nil, urgent: true)
+    }
+
+    private func cancelRetry(_ slot: Slot) {
+        slot.retry?.cancel()
+        slot.retry = nil
+    }
+
+    /// Waits until none of these actions has a step in progress. A scheduled retry does not count.
+    private func settle(_ slots: [Slot]) async {
+        for slot in slots where slot.worker != nil {
+            await withCheckedContinuation { slot.waiters.append($0) }
+        }
+    }
+
+    // MARK: - Session record
+
+    private func saveEntry(for slot: Slot, snapshot: ActionSnapshot) throws {
+        guard unreadableLeftover.isEmpty else { throw EngineError.unreadableLeftoverNotRestored }
+        var next = record ?? SessionRecord(game: gameMode.game)
+        next.actions[slot.id] = ActionRecord(snapshot: snapshot, appliedAt: Date())
+        try store.save(next)
+        record = next
+    }
+
+    private func forgetUndo(of slot: Slot, _ undo: Undo) throws {
+        switch undo {
+        case .snapshot:
+            guard var next = record else { return }
+            next.actions[slot.id] = nil
+            if next.actions.isEmpty {
+                try store.clear()
+                record = nil
+            } else {
+                try store.save(next)
+                record = next
+            }
+        case .withoutSnapshot:
+            if unreadableLeftover.contains(slot.id) {
+                if unreadableLeftover.count == 1, record == nil { try store.clear() }
+                unreadableLeftover.remove(slot.id)
+            }
+            slot.needsUndoWithoutSnapshot = false
+        }
+    }
+
+    // MARK: - Status
+
+    private func currentStatus() -> EngineStatus {
+        EngineStatus(
+            gameMode: gameMode,
+            isAutomationPaused: isAutomationPaused,
+            isHeldUntilNextGame: isHeld,
+            actions: slots.map {
+                ActionStatus(descriptor: $0.action.descriptor, isEnabled: $0.isEnabled, isApplied: $0.isApplied, lastError: $0.lastError)
+            }
+        )
+    }
+
+    private func publish() {
+        let status = currentStatus()
+        guard status != publishedStatus else { return }
+        publishedStatus = status
+        for continuation in statusContinuations.values { continuation.yield(status) }
+    }
+
+    private func removeStatusContinuation(_ key: Int) {
+        statusContinuations[key] = nil
+    }
+
+    private func lookUp(_ id: ActionID) -> Slot? {
+        slots.first { $0.id == id }
+    }
+}
+
+// MARK: - Per-action state
+
+private enum Undo {
+    case snapshot(ActionSnapshot)
+    /// The saved state was lost or never existed.
+    case withoutSnapshot
+
+    var snapshot: ActionSnapshot? {
+        if case .snapshot(let snapshot) = self { snapshot } else { nil }
+    }
+}
+
+private enum EngineError: LocalizedError {
+    case unreadableLeftoverNotRestored
+
+    var errorDescription: String? {
+        "an unreadable session file from an earlier run is still being restored"
+    }
+}
+
+/// Only touched by the engine actor.
+private final class Slot {
+    let action: any Action
+    var id: ActionID { action.descriptor.id }
+
+    var isEnabled: Bool
+    /// What the menu shows: our change may be in place. Set by a successful `activate` or a
+    /// leftover record, cleared by a successful undo.
+    var isApplied = false
+    var lastError: String?
+    /// Errors from applying stay until the next successful `activate`, not the undo that follows.
+    var isLastErrorFromApplying = false
+
+    /// The last call that changed anything was a successful `activate`.
+    var isActivated = false
+    /// Between the start of `captureState` and the end of `activate`.
+    var isApplying = false
+    /// For undo requests that have no record: "Restore everything" and an unreadable leftover.
+    var needsUndoWithoutSnapshot = false
+    /// Set after applying failed or found the change already in place.
+    var isSkippedUntilNextActive = false
+
+    /// The wanted state at the last update, and why it changed. Passed to the action.
+    var target = false
+    var trigger: ActionTrigger = .gameStarted
+
+    var worker: Task<Void, Never>?
+    var waiters: [CheckedContinuation<Void, Never>] = []
+    var activation: Task<Void, any Error>?
+    var isActivationCancelled = false
+    var retry: Task<Void, Never>?
+    var retryGeneration = 0
+    var failedUndoCount = 0
+
+    init(action: any Action, isEnabled: Bool) {
+        self.action = action
+        self.isEnabled = isEnabled
+    }
+}
+
+private func describe(_ error: any Error) -> String {
+    (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+}
+
+private extension GameModeState {
+    var logName: String {
+        switch self {
+        case .inactive: "inactive"
+        case .active: "active"
+        case .paused: "paused"
+        }
+    }
 }
