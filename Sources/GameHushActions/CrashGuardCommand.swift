@@ -164,40 +164,28 @@ struct CrashRestorer: Sendable {
     /// About seven seconds in all. Then the guard gives up, and the next launch of the app undoes it.
     static let retryDelays: [Duration] = [.milliseconds(250), .milliseconds(500), .seconds(1), .seconds(2), .seconds(4)]
 
-    enum Decision: Equatable {
-        case nothingToDo
-        case restore(ActionSnapshot?, game: GameIdentity?)
-    }
-
     let store: any SessionStoring
     let action: any Action
     let clock: any Clock<Duration>
 
-    /// Undo the action if the session lists it or cannot be read. After a clean quit there is no
-    /// session, and nothing to do.
-    func decision(for load: SessionLoadResult) -> Decision {
-        switch load {
-        case .none:
-            return .nothingToDo
-        case .record(let record):
-            guard let entry = record.actions[action.descriptor.id] else { return .nothingToDo }
-            return .restore(entry.snapshot, game: record.game)
-        case .unreadable:
-            return .restore(nil, game: nil)
-        }
-    }
-
-    /// Returns false if the undo still failed after the last retry. Only reads the session file:
-    /// what is left in it is for the next launch, which also runs the user's "off" scripts.
+    /// Always undoes the action, because nothing here tells a clean quit from a session file that was
+    /// deleted during a game. After a clean quit, that changes nothing. Returns false if the undo
+    /// still failed after the last retry. Only reads the session file: what is left in it is for the
+    /// next launch, which also runs the user's "off" scripts.
     func restoreAfterAppExit() async -> Bool {
-        let load = store.load()
-        if case .unreadable(let reason) = load {
+        var game: GameIdentity?
+        var snapshot: ActionSnapshot?
+        switch store.load() {
+        case .none:
+            break
+        case .record(let record):
+            game = record.game
+            snapshot = record.actions[action.descriptor.id]?.snapshot
+        case .unreadable(let reason):
             Log.crashGuard.error("The session file is unreadable (\(reason, privacy: .public)); restoring anyway")
         }
-        guard case .restore(let snapshot, let game) = decision(for: load) else {
-            Log.crashGuard.notice("Nothing to restore")
-            return true
-        }
+        Log.crashGuard.notice(
+            "Undoing \(action.descriptor.id, privacy: .public) (saved state: \(snapshot != nil, privacy: .public))")
         let context = ActionContext(game: game, trigger: .crashRecovery)
         for attempt in 0...Self.retryDelays.count {
             if attempt > 0 {
@@ -205,7 +193,7 @@ struct CrashRestorer: Sendable {
             }
             do {
                 try await action.deactivate(context, restoring: snapshot)
-                Log.crashGuard.notice("Restored \(action.descriptor.id, privacy: .public)")
+                // The action has logged whether anything had to change.
                 return true
             } catch {
                 Log.crashGuard.error(
@@ -221,5 +209,9 @@ struct CrashRestorer: Sendable {
 private struct GuardOnlyUndoes: CrashGuarding {
     func ensureRunning() async throws {
         throw SpotlightShortcutError.crashGuardNotRunning(detail: "the guard never turns the shortcut off")
+    }
+
+    func losses() -> AsyncStream<Void> {
+        AsyncStream { $0.finish() }
     }
 }

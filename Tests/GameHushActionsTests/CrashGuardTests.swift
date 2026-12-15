@@ -32,34 +32,28 @@ import Testing
 /// Watches real child processes of the test runner. The "parent" check is replaced, because the
 /// test runner is not their child.
 @Suite struct ParentWatchTests {
-    private func spawn(_ script: String, input: Pipe? = nil) throws -> Process {
-        let process = Process()
-        process.executableURL = URL(filePath: "/bin/sh")
-        process.arguments = ["-c", script]
-        if let input { process.standardInput = input }
-        try process.run()
-        return process
-    }
-
     @Test func noticesAKill() async throws {
-        let process = try spawn("exec sleep 600")
-        let pid = process.processIdentifier
+        let pid = try spawnShell("exec sleep 600")
+        defer { killAndCollect(pid) }
         let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
         kill(pid, SIGKILL)
         await watch.waitForExit()
-        process.waitUntilExit()
     }
 
     @Test func noticesANormalExit() async throws {
-        let input = Pipe()
-        let process = try spawn("read line; exit 3", input: input)
-        let pid = process.processIdentifier
-        let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
-        try input.fileHandleForWriting.close()
-        await watch.waitForExit()
-        process.waitUntilExit()
-        #expect(process.terminationReason == .exit)
-        #expect(process.terminationStatus == 3)
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let exitNow = directory.appending(path: "exit-now")
+        let pid = try spawnShell("until [ -e '\(exitNow.path)' ]; do sleep 0.01; done; exit 3")
+        do {
+            let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
+            try Data().write(to: exitNow)
+            await watch.waitForExit()
+        } catch {
+            killAndCollect(pid)
+            throw error
+        }
+        #expect(killAndCollect(pid) == 3 << 8)
     }
 
     /// A pipe would stay open while the app's scripts hold an inherited copy; the exit event does not.
@@ -67,12 +61,8 @@ import Testing
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let childFile = directory.appending(path: "child")
-        let process = try spawn("sleep 600 & echo $! > '\(childFile.path)'; exec sleep 600")
-        let pid = process.processIdentifier
-        defer {
-            kill(pid, SIGKILL)
-            process.waitUntilExit()
-        }
+        let pid = try spawnShell("sleep 600 & echo $! > '\(childFile.path)'; exec sleep 600")
+        defer { killAndCollect(pid) }
         let watch = try #require(try ParentWatch(parent: pid, currentParent: { pid }))
 
         var child: pid_t?
@@ -91,19 +81,15 @@ import Testing
     }
 
     @Test func isNilWhenTheProcessIsNoLongerTheParent() throws {
-        let process = try spawn("exec sleep 600")
-        defer {
-            kill(process.processIdentifier, SIGKILL)
-            process.waitUntilExit()
-        }
+        let pid = try spawnShell("exec sleep 600")
+        defer { killAndCollect(pid) }
         // An orphaned guard reports launchd as its parent.
-        #expect(try ParentWatch(parent: process.processIdentifier, currentParent: { 1 }) == nil)
+        #expect(try ParentWatch(parent: pid, currentParent: { 1 }) == nil)
     }
 
     @Test func isNilWhenTheProcessIsGone() throws {
-        let process = try spawn("exit 0")
-        process.waitUntilExit()
-        let pid = process.processIdentifier
+        let pid = try spawnShell("exit 0")
+        killAndCollect(pid)
         #expect(try ParentWatch(parent: pid, currentParent: { pid }) == nil)
     }
 }
@@ -127,16 +113,6 @@ import Testing
         return (CrashRestorer(store: store, action: action, clock: clock), store)
     }
 
-    @Test func followsTheGuardProcessRules() {
-        let (restorer, _) = restorer(.none, action: RecordingAction())
-        #expect(restorer.decision(for: .none) == .nothingToDo)
-        #expect(restorer.decision(for: .record(Self.record([ActionID(rawValue: "hooks")]))) == .nothingToDo)
-        #expect(
-            restorer.decision(for: .record(Self.record([SpotlightShortcutAction.id, ActionID(rawValue: "hooks")])))
-                == .restore(Self.snapshot, game: Self.game))
-        #expect(restorer.decision(for: .unreadable(reason: "damaged")) == .restore(nil, game: nil))
-    }
-
     @Test func restoresTheShortcutWhenTheSessionListsIt() async {
         let action = RecordingAction()
         let (restorer, store) = restorer(.record(Self.record([SpotlightShortcutAction.id])), action: action)
@@ -145,20 +121,17 @@ import Testing
         #expect(store.writeCount == 0)
     }
 
-    @Test func restoresWhenTheSessionIsUnreadable() async {
-        let action = RecordingAction()
-        let (restorer, store) = restorer(.unreadable(reason: "schema 9"), action: action)
-        #expect(await restorer.restoreAfterAppExit())
-        #expect(action.calls == [.init(context: ActionContext(game: nil, trigger: .crashRecovery), snapshot: nil)])
-        #expect(store.writeCount == 0)
-    }
+    /// What the guard can find when there is no snapshot for the shortcut.
+    private static let sessionsWithoutASnapshot: [SessionLoadResult] = [
+        .none, .record(record([ActionID(rawValue: "hooks")])), .unreadable(reason: "schema 9"),
+    ]
 
-    @Test(arguments: [SessionLoadResult.none, .record(record([ActionID(rawValue: "hooks")]))])
-    func doesNothingWhenTheShortcutIsNotListed(load: SessionLoadResult) async {
+    @Test(arguments: zip(sessionsWithoutASnapshot, [nil, game, nil]))
+    func restoresWithoutASnapshotWhenTheSessionHasNone(load: SessionLoadResult, game: GameIdentity?) async {
         let action = RecordingAction()
         let (restorer, store) = restorer(load, action: action)
         #expect(await restorer.restoreAfterAppExit())
-        #expect(action.calls.isEmpty)
+        #expect(action.calls == [.init(context: ActionContext(game: game, trigger: .crashRecovery), snapshot: nil)])
         #expect(store.writeCount == 0)
     }
 
@@ -188,6 +161,45 @@ import Testing
         let (restorer, _) = restorer(.record(Self.record([SpotlightShortcutAction.id])), action: action)
         #expect(await restorer.restoreAfterAppExit())
         #expect(hotKeys.live64)
+    }
+
+    /// For example a session file that was deleted during the game, before the app crashed.
+    @Test(arguments: sessionsWithoutASnapshot, [nil, true] as [Bool?])
+    func turnsTheRealActionBackOnWithoutASnapshot(load: SessionLoadResult, saved: Bool?) async {
+        let hotKeys = FakeHotKeys {
+            $0.live[64] = false
+            $0.saved[64] = saved
+        }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        let (restorer, _) = restorer(load, action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.live64)
+    }
+
+    @Test(arguments: sessionsWithoutASnapshot)
+    func leavesItOffWithoutASnapshotWhenItIsSavedAsOff(load: SessionLoadResult) async {
+        let hotKeys = FakeHotKeys {
+            $0.live[64] = false
+            $0.saved[64] = false
+        }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        let (restorer, _) = restorer(load, action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.live64 == false)
+        #expect(hotKeys.state.withLock { $0.setCalls }.isEmpty)
+    }
+
+    /// The app has undone everything and removed the file, so the shortcut is on. A saved "off"
+    /// that was never applied stays that way.
+    @Test(arguments: [nil, true, false] as [Bool?])
+    func changesNothingAfterACleanQuit(saved: Bool?) async {
+        let hotKeys = FakeHotKeys { $0.saved[64] = saved }
+        let before = hotKeys.state.withLock { ($0.live, $0.saved) }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        let (restorer, store) = restorer(.none, action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.state.withLock { ($0.live, $0.saved) } == before)
+        #expect(store.writeCount == 0)
     }
 
     @Test func turnsItBackOnWhenItWasSavedAsOffBeforeTheGame() async {

@@ -68,4 +68,10 @@ public protocol AutomationControlling: Sendable {
 public protocol CrashGuarding: Sendable {
     /// Returns once the guard is confirmed to be watching. Cheap when it already is.
     func ensureRunning() async throws
+
+    /// Yields each time a guard that was confirmed to be watching is lost: it has stopped and could
+    /// not be replaced at once. Whatever relies on it must then be undone, because nothing would
+    /// restore the Mac any more. No new guard is started until `ensureRunning()` is called again.
+    /// A loss is kept until it is read, also when nobody is listening yet. For a single listener.
+    func losses() -> AsyncStream<Void>
 }
