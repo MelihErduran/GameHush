@@ -10,13 +10,16 @@ import GameHushCore
 ///   Workers of different actions are independent, so a slow script never delays the shortcut.
 /// - Every change to the session record is made and saved within one synchronous stretch of the
 ///   actor, without an `await` in between, so concurrent workers cannot lose each other's updates.
+///   An entry is added only once it is on disk, but leaves the record as soon as it is undone, even
+///   if the file cannot be written. So the file may list too much for a while, but never too little.
 /// - Events (Game Mode, settings, interruptions, timers) only update the wanted state and wake the
 ///   workers. If an action stops being wanted while its `activate` runs, that call, which runs in a
 ///   task of its own, is cancelled, and the worker undoes it next.
 public actor AutomationEngine: AutomationControlling {
     public static let defaultGracePeriod: Duration = .seconds(15)
-    /// Waits before each new attempt to undo an action whose `deactivate` failed. The last repeats.
-    static let undoRetryDelays: [Duration] = [.seconds(1), .seconds(5), .seconds(30), .seconds(60)]
+    /// Waits before each new attempt to undo an action whose `deactivate` failed, or to write the
+    /// session file. The last repeats.
+    private static let retryDelays: [Duration] = [.seconds(1), .seconds(5), .seconds(30), .seconds(60)]
 
     private let detector: any GameModeDetector
     private let store: any SessionStoring
@@ -35,11 +38,13 @@ public actor AutomationEngine: AutomationControlling {
     private var isStopped = false
     private var listener: Task<Void, Never>?
 
-    /// What is on disk, as far as this process knows. Nil when there is no file.
+    /// What still has to be undone. Nil when nothing does, and then there should be no file.
     private var record: SessionRecord?
+    private var file = FileState.current
+    /// Runs while the file has to be written or deleted and the last attempt failed.
+    private var writeRetry: Task<Void, Never>?
     /// Actions still to be undone because the session file found at start was unreadable.
-    /// Until they are, that file stays as it is, so that the guard and the next launch still see
-    /// it, and nothing new can be saved or applied.
+    /// Until they are, that file stays as it is, so that the guard and the next launch still see it.
     private var unreadableLeftover: Set<ActionID> = []
 
     private var statusContinuations: [Int: AsyncStream<EngineStatus>.Continuation] = [:]
@@ -153,6 +158,7 @@ public actor AutomationEngine: AutomationControlling {
             listener?.cancel()
             listener = nil
             stopGraceTimer()
+            stopWriteRetry()
             for slot in slots {
                 slot.interruptionListener?.cancel()
                 cancelRetry(slot)
@@ -161,6 +167,7 @@ public actor AutomationEngine: AutomationControlling {
             publish()
         }
         await settle(slots)
+        if file != .current { writeFile() }
     }
 
     // MARK: - Events
@@ -176,21 +183,15 @@ public actor AutomationEngine: AutomationControlling {
                 Log.engine.error("Dropping unknown action \(id, privacy: .public) from the leftover session")
                 leftover.actions[id] = nil
             }
-            if leftover.actions.isEmpty || !unknown.isEmpty {
-                do {
-                    if leftover.actions.isEmpty { try store.clear() } else { try store.save(leftover) }
-                } catch {
-                    Log.engine.error("Could not rewrite the leftover session: \(describe(error), privacy: .public)")
-                }
-            }
-            guard !leftover.actions.isEmpty else { return }
-            record = leftover
+            record = leftover.actions.isEmpty ? nil : leftover
+            if record == nil || !unknown.isEmpty { writeFile() }
             for slot in slots where leftover.actions[slot.id] != nil {
                 slot.isApplied = true
                 update(slot, because: .crashRecovery, urgent: true)
             }
         case .unreadable(let reason):
             Log.engine.error("The leftover session file is unreadable (\(reason, privacy: .public)); undoing every action without saved state")
+            file = .unreadable
             unreadableLeftover = Set(slots.map(\.id))
             for slot in slots {
                 slot.needsUndoWithoutSnapshot = true
@@ -407,18 +408,14 @@ public actor AutomationEngine: AutomationControlling {
         do {
             try await slot.action.deactivate(context, restoring: undo.snapshot)
         } catch {
-            undoingFailed(slot, "Could not undo: \(describe(error))")
+            let message = "Could not undo: \(describe(error))"
+            Log.engine.error("\(slot.id, privacy: .public): \(message, privacy: .public)")
+            slot.undoError = message
+            publish()
             scheduleRetry(slot)
             return false
         }
-        do {
-            try forgetUndo(of: slot, undo)
-        } catch {
-            // Undone, but the file still lists it. Doing both again later is safe.
-            undoingFailed(slot, "Could not update the session file: \(describe(error))")
-            scheduleRetry(slot)
-            return false
-        }
+        forgetUndo(of: slot, undo)
         slot.isApplied = false
         slot.failedUndoCount = 0
         slot.undoError = nil
@@ -442,16 +439,9 @@ public actor AutomationEngine: AutomationControlling {
         slot.target = false
     }
 
-    private func undoingFailed(_ slot: Slot, _ message: String) {
-        Log.engine.error("\(slot.id, privacy: .public): \(message, privacy: .public)")
-        slot.undoError = message
-        publish()
-    }
-
     private func scheduleRetry(_ slot: Slot) {
         guard !isStopped else { return }
-        let delays = Self.undoRetryDelays
-        let delay = delays[min(slot.failedUndoCount, delays.count - 1)]
+        let delay = Self.retryDelay(afterFailures: slot.failedUndoCount)
         slot.failedUndoCount += 1
         slot.retryGeneration += 1
         let generation = slot.retryGeneration
@@ -460,6 +450,10 @@ public actor AutomationEngine: AutomationControlling {
             do { try await clock.sleep(for: delay) } catch { return }
             self.retryDue(slot, generation)
         }
+    }
+
+    private static func retryDelay(afterFailures count: Int) -> Duration {
+        retryDelays[min(count, retryDelays.count - 1)]
     }
 
     private func retryDue(_ slot: Slot, _ generation: Int) {
@@ -483,32 +477,62 @@ public actor AutomationEngine: AutomationControlling {
     // MARK: - Session record
 
     private func saveEntry(for slot: Slot, snapshot: ActionSnapshot) throws {
-        guard unreadableLeftover.isEmpty else { throw EngineError.unreadableLeftoverNotRestored }
+        // Everything it stands for may be undone by now, with only the file left to delete.
+        if file == .unreadable { writeFile() }
+        guard file != .unreadable else { throw EngineError.unreadableLeftoverNotRestored }
         var next = record ?? SessionRecord(game: gameMode.game)
         next.actions[slot.id] = ActionRecord(snapshot: snapshot, appliedAt: Date())
         try store.save(next)
         record = next
+        fileWasWritten()
     }
 
-    private func forgetUndo(of slot: Slot, _ undo: Undo) throws {
+    private func forgetUndo(of slot: Slot, _ undo: Undo) {
         switch undo {
         case .snapshot:
-            guard var next = record else { return }
-            next.actions[slot.id] = nil
-            if next.actions.isEmpty {
-                try store.clear()
-                record = nil
-            } else {
-                try store.save(next)
-                record = next
-            }
+            record?.actions[slot.id] = nil
+            if record?.actions.isEmpty == true { record = nil }
+            writeFile()
         case .withoutSnapshot:
-            if unreadableLeftover.contains(slot.id) {
-                if unreadableLeftover.count == 1, record == nil { try store.clear() }
-                unreadableLeftover.remove(slot.id)
-            }
             slot.needsUndoWithoutSnapshot = false
+            if unreadableLeftover.remove(slot.id) != nil { writeFile() }
         }
+    }
+
+    /// Brings the file in line with `record`, and keeps trying if that fails.
+    private func writeFile() {
+        guard unreadableLeftover.isEmpty else { return }
+        do {
+            if let record { try store.save(record) } else { try store.clear() }
+            fileWasWritten()
+        } catch {
+            Log.engine.error("Could not update the session file: \(describe(error), privacy: .public)")
+            if file == .current { file = .outdated }
+            retryWritingLater()
+        }
+    }
+
+    private func fileWasWritten() {
+        file = .current
+        stopWriteRetry()
+    }
+
+    private func retryWritingLater() {
+        guard writeRetry == nil, !isStopped else { return }
+        let clock = clock
+        writeRetry = Task {
+            for failures in 0... {
+                do { try await clock.sleep(for: Self.retryDelay(afterFailures: failures)) } catch { return }
+                // Cancelled by the first write that succeeds, maybe after this timer has fired.
+                guard !Task.isCancelled else { return }
+                self.writeFile()
+            }
+        }
+    }
+
+    private func stopWriteRetry() {
+        writeRetry?.cancel()
+        writeRetry = nil
     }
 
     // MARK: - Status
@@ -550,6 +574,15 @@ private enum Undo {
     var snapshot: ActionSnapshot? {
         if case .snapshot(let snapshot) = self { snapshot } else { nil }
     }
+}
+
+/// How the session file compares to the engine's record.
+private enum FileState {
+    case current
+    /// A write failed, so it still lists actions that are already undone.
+    case outdated
+    /// Left by an earlier run. It has to be deleted before anything new may be saved.
+    case unreadable
 }
 
 private enum EngineError: LocalizedError {

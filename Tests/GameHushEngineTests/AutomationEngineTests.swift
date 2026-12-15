@@ -253,6 +253,166 @@ private struct Harness {
         await h.engine.shutdown()
     }
 
+    // MARK: - Failed writes
+
+    @Test func aSuccessfulUndoIsNotRepeatedWhenTheFileCannotBeWritten() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.store.setFailSaves(true)
+        await h.engine.setAction(h.slow.id, enabled: false)
+        #expect(h.slow.callNames == ["capture", "activate", "deactivate"])
+        #expect(await h.status(of: h.slow).isApplied == false)
+        #expect(await h.status(of: h.slow).lastError == nil)
+        #expect(h.store.record.map { Set($0.actions.keys) } == [h.quick.id, h.slow.id], "still on disk")
+
+        // Only the write is tried again, with the waits of a failed undo.
+        var attempts = h.store.attemptCount
+        for delay in [Duration.seconds(1), .seconds(5), .seconds(30), .seconds(60), .seconds(60)] {
+            try await h.waitForSleepers(1)
+            h.clock.advance(by: delay - .milliseconds(1))
+            try await letOtherTasksRun()
+            #expect(h.store.attemptCount == attempts, "no attempt before \(delay)")
+            h.clock.advance(by: .milliseconds(1))
+            attempts += 1
+            try await eventually("write \(attempts)") { h.store.attemptCount == attempts }
+        }
+        h.store.setFailSaves(false)
+        try await h.waitForSleepers(1)
+        h.clock.advance(by: .seconds(60))
+        try await eventually("file updated") { h.store.record.map { Set($0.actions.keys) } == [h.quick.id] }
+        try await letOtherTasksRun()
+        #expect(h.clock.sleeperCount == 0)
+        #expect(h.slow.count("deactivate") == 1)
+        #expect(await h.status(of: h.quick).isApplied)
+        await h.engine.shutdown()
+    }
+
+    /// Deleting a file works on a full disk.
+    @Test func theLastUndoDeletesTheFileAlthoughTheWriteBeforeItFailed() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.store.setFailSaves(true)
+        await h.engine.setAction(h.quick.id, enabled: false)
+        try await h.waitForSleepers(1)
+        await h.engine.setAction(h.slow.id, enabled: false)
+        #expect(h.store.contents == .none)
+        try await h.waitForSleepers(0)
+        #expect(h.quick.count("deactivate") == 1)
+        #expect(h.slow.count("deactivate") == 1)
+        await h.engine.shutdown()
+    }
+
+    @Test func bothUndoneAtOnceOnAFullDiskLeaveNoFile() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.store.setFailSaves(true)
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.quick, h.slow)
+        #expect(h.store.contents == .none)
+        try await h.waitForSleepers(0)
+        #expect(h.quick.count("deactivate") == 1)
+        #expect(h.slow.count("deactivate") == 1)
+        await h.engine.shutdown()
+    }
+
+    @Test func aNewRecordReplacesAWriteThatIsStillPending() async throws {
+        let h = Harness()
+        try await h.startInGame(gameA)
+        h.store.setFailSaves(true)
+        h.store.setFailClears(true)
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.quick, h.slow)
+        try await h.waitForSleepers(1)
+        #expect(h.store.record?.game == gameA)
+
+        h.store.setFailSaves(false)
+        h.store.setFailClears(false)
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        try await h.waitForSleepers(0)
+        let saved = h.store.record
+        #expect(saved?.game == gameB)
+        #expect(saved.map { Set($0.actions.keys) } == [h.quick.id, h.slow.id])
+
+        let attempts = h.store.attemptCount
+        h.clock.advance(by: .seconds(120))
+        try await letOtherTasksRun()
+        #expect(h.store.record == saved)
+        #expect(h.store.attemptCount == attempts)
+        #expect(h.quick.count("deactivate") == 1)
+        await h.engine.shutdown()
+        #expect(h.store.contents == .none)
+    }
+
+    @Test func aWriteStaysPendingWhenTheNextGameCannotBeSavedEither() async throws {
+        let h = Harness()
+        try await h.startInGame(gameA)
+        h.store.setFailSaves(true)
+        h.store.setFailClears(true)
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.quick, h.slow)
+        h.detector.send(.active(gameB))
+        try await eventually("errors are reported") {
+            await h.status().actions.allSatisfy { $0.lastError != nil }
+        }
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate", "capture"])
+        #expect(h.store.record?.game == gameA)
+
+        h.store.setFailClears(false)
+        try await h.waitForSleepers(1)
+        h.clock.advance(by: .seconds(1))
+        try await eventually("file deleted") { h.store.contents == .none }
+        try await h.waitForSleepers(0)
+        #expect(h.quick.count("deactivate") == 1)
+        await h.engine.shutdown()
+    }
+
+    @Test func shutdownTriesAPendingWriteOnceMore() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.store.setFailClears(true)
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.quick, h.slow)
+        try await h.waitForSleepers(1)
+        h.store.setFailClears(false)
+        await h.engine.shutdown()
+        #expect(h.store.contents == .none)
+        #expect(h.clock.sleeperCount == 0)
+        #expect(h.quick.count("deactivate") == 1)
+        #expect(h.slow.count("deactivate") == 1)
+    }
+
+    @Test func shutdownReturnsWhenTheFileStillCannotBeWritten() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.store.setFailSaves(true)
+        h.store.setFailClears(true)
+        await h.engine.shutdown()
+        #expect(h.quick.count("deactivate") == 1)
+        #expect(h.slow.count("deactivate") == 1)
+        #expect(h.store.record.map { Set($0.actions.keys) } == [h.quick.id, h.slow.id])
+        #expect(h.clock.sleeperCount == 0)
+    }
+
+    @Test func anUndoneActionIsNotDroppedFromTheRecordWithOneThatFailed() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.store.setFailSaves(true)
+        h.quick.configure { $0.deactivateFailures = 1 }
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.slow)
+        // The undo of one, the write for the other.
+        try await h.waitForSleepers(2)
+        #expect(h.store.record?.actions[h.quick.id]?.snapshot == original)
+        h.clock.advance(by: .seconds(1))
+        try await h.waitUntilUndone(h.quick)
+        #expect(h.store.contents == .none)
+        try await h.waitForSleepers(0)
+        #expect(h.quick.count("deactivate") == 2)
+        #expect(h.slow.count("deactivate") == 1)
+        await h.engine.shutdown()
+    }
+
     // MARK: - Errors
 
     @Test func switchingOffClearsAnApplyErrorAndSwitchingOnTriesAgain() async throws {
@@ -904,6 +1064,85 @@ private struct Harness {
         h.clock.advance(by: .seconds(5))
         try await eventually("file removed") { h.store.contents == .none }
         #expect(h.quick.calls.allSatisfy { if case .deactivate(_, nil) = $0 { true } else { false } })
+        await h.engine.shutdown()
+    }
+
+    @Test func anUnreadableLeftoverThatCannotBeDeletedBlocksOnlyNewChanges() async throws {
+        let h = Harness(store: MemoryStore(.unreadable))
+        h.store.setFailClears(true)
+        await h.engine.start()
+        #expect(h.store.contents == .unreadable)
+        try await h.waitForSleepers(1)
+
+        h.detector.send(.active(gameA))
+        try await eventually("errors are reported") {
+            await h.status().actions.allSatisfy { $0.lastError != nil }
+        }
+        for delay in [Duration.seconds(1), .seconds(5), .seconds(30), .seconds(60)] {
+            let attempts = h.store.attemptCount
+            h.clock.advance(by: delay)
+            try await eventually("another attempt") { h.store.attemptCount > attempts }
+            try await h.waitForSleepers(1)
+        }
+        #expect(h.store.contents == .unreadable)
+        for action in [h.quick, h.slow] {
+            #expect(action.callNames == ["deactivate", "capture"])
+        }
+
+        h.store.setFailClears(false)
+        h.clock.advance(by: .seconds(60))
+        try await eventually("file removed") { h.store.contents == .none }
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        #expect(h.quick.callNames == ["deactivate", "capture", "capture", "activate"])
+        #expect(h.store.record?.game == gameB)
+        await h.engine.shutdown()
+    }
+
+    /// A game that starts between two attempts does not have to go without.
+    @Test func aNewGameDeletesAnUnreadableLeftoverThatIsFullyUndone() async throws {
+        let h = Harness(store: MemoryStore(.unreadable))
+        h.store.setFailClears(true)
+        await h.engine.start()
+        h.store.setFailClears(false)
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        #expect(h.store.record.map { Set($0.actions.keys) } == [h.quick.id, h.slow.id])
+        try await h.waitForSleepers(0)
+        #expect(h.quick.callNames == ["deactivate", "capture", "activate"])
+        await h.engine.shutdown()
+    }
+
+    @Test func shutdownTriesOnceMoreToDeleteAnUnreadableLeftover() async throws {
+        let h = Harness(store: MemoryStore(.unreadable))
+        h.store.setFailClears(true)
+        await h.engine.start()
+        h.store.setFailClears(false)
+        await h.engine.shutdown()
+        #expect(h.store.contents == .none)
+        #expect(h.quick.callNames == ["deactivate"])
+        #expect(h.slow.callNames == ["deactivate"])
+        #expect(h.clock.sleeperCount == 0)
+    }
+
+    @Test func shutdownKeepsAnUnreadableLeftoverWhileAnUndoFails() async throws {
+        let h = Harness(store: MemoryStore(.unreadable))
+        h.quick.configure { $0.deactivateFailures = 100 }
+        await h.engine.start()
+        await h.engine.shutdown()
+        #expect(h.store.contents == .unreadable)
+    }
+
+    @Test func aLeftoverOfOnlyUnknownActionsIsDeletedLaterIfNotAtOnce() async throws {
+        let entry = ActionRecord(snapshot: original, appliedAt: Date(timeIntervalSince1970: 0))
+        let h = Harness(store: MemoryStore(.record(SessionRecord(game: gameB, actions: [ActionID(rawValue: "retired"): entry]))))
+        h.store.setFailClears(true)
+        await h.engine.start()
+        h.store.setFailClears(false)
+        try await h.waitForSleepers(1)
+        h.clock.advance(by: .seconds(1))
+        try await eventually("file removed") { h.store.contents == .none }
+        #expect(h.quick.calls.isEmpty && h.slow.calls.isEmpty)
         await h.engine.shutdown()
     }
 
