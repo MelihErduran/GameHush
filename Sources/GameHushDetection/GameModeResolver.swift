@@ -44,30 +44,49 @@ enum ReadTrigger: Sendable {
 ///   app in front.
 /// - At that very moment another app, or none that could be a game, may be in front. So a second
 ///   look about a second later takes the app in front then, and without one the state is `.inactive`.
+///   Until then the game is reported as unknown, unless the first look found the game already
+///   settled in this session, or found no usable app while one is settled. That is the usual
+///   return from a pause, which then keeps its name.
 /// - A reading of "on" that was not just posted (at start, on wake, after an app switch) may be
 ///   stale. It counts only while the frontmost app has a window covering a whole screen, which is
 ///   checked at every reading. Otherwise the state is `.inactive`.
-/// - A pause never identifies anything: the app in front then is not the game.
-/// - Once the identified game's process is gone, the state is `.inactive` whatever gamepolicyd says,
-///   until gamepolicyd reports "off" or posts "on" for the next game.
+/// - A pause never identifies anything: the app in front then is not the game. Nor does it report a
+///   game that is not settled.
+/// - Once the process taken for the game is gone, settled or not, the state is `.inactive` whatever
+///   gamepolicyd says, until gamepolicyd reports "off" or posts "on" for the next game.
 struct GameModeResolver {
     private enum Session: Equatable {
         /// No game is known to be running, so "on" is not trusted yet.
         case unconfirmed
-        /// "On" was only read, with this app in front and covering a screen.
+        /// "On" was only read, with this app in front and covering a screen. Its name counts as settled.
         case provisional(GameIdentity)
-        /// gamepolicyd posted "on". The game is nil if no app in front could be it, which lasts only
-        /// until the second look.
-        case confirmed(GameIdentity?, lookedAgain: Bool)
+        /// gamepolicyd posted "on". The first value is the app taken for the game, nil if no app in
+        /// front could be it. The second look replaces it with the app in front then, which counts
+        /// as settled. `settled` is the game settled last in this session, if any.
+        case confirmed(GameIdentity?, settled: GameIdentity?, lookedAgain: Bool)
         /// The game exited. Whatever gamepolicyd still reports is stale.
         case ended
 
-        var game: GameIdentity? {
+        /// The app taken for the game, settled or not. Its exit ends the session.
+        var candidate: GameIdentity? {
             switch self {
             case .unconfirmed, .ended: nil
             case .provisional(let game): game
-            case .confirmed(let game, _): game
+            case .confirmed(let candidate, _, _): candidate
             }
+        }
+
+        var settled: GameIdentity? {
+            switch self {
+            case .unconfirmed, .ended: nil
+            case .provisional(let game): game
+            case .confirmed(_, let settled, _): settled
+            }
+        }
+
+        /// The game as reported: only a settled one is ever named.
+        var game: GameIdentity? {
+            candidate == settled ? candidate : nil
         }
     }
 
@@ -102,7 +121,7 @@ struct GameModeResolver {
     /// True while a posted "on" still needs its second look. Not during a pause, when the app in
     /// front is not the game.
     var awaitsSecondLook: Bool {
-        guard case .active = current, case .confirmed(_, lookedAgain: false) = session else { return false }
+        guard case .active = current, case .confirmed(_, _, lookedAgain: false) = session else { return false }
         return true
     }
 
@@ -126,15 +145,16 @@ struct GameModeResolver {
             frontmost().flatMap { couldBeTheGame($0) ? $0 : nil }
         }
         func gameExited() -> Bool {
-            session.game.map { !isRunning($0.processIdentifier) } ?? false
+            session.candidate.map { !isRunning($0.processIdentifier) } ?? false
         }
 
         switch policy {
         case .off:
             session = .unconfirmed
         case .on where trigger == .posted:
-            // If nothing in front can name it, keep the game already known until the second look.
-            session = .confirmed(candidate() ?? session.game, lookedAgain: false)
+            // If nothing in front can name it, keep the app already taken for it until the second
+            // look. The game settled before keeps its name if this is the same one.
+            session = .confirmed(candidate() ?? session.candidate, settled: session.settled, lookedAgain: false)
         case .on where gameExited():
             // Ended below. The app that was behind the game is not the next game.
             break
@@ -147,7 +167,7 @@ struct GameModeResolver {
                     session = .unconfirmed
                 }
             case .confirmed where trigger == .secondLook:
-                session = candidate().map { .confirmed($0, lookedAgain: true) } ?? .unconfirmed
+                session = candidate().map { .confirmed($0, settled: $0, lookedAgain: true) } ?? .unconfirmed
             case .confirmed, .ended:
                 // A stale "on" after an exit the process check saw is never confirmed by a window.
                 break
@@ -156,7 +176,7 @@ struct GameModeResolver {
             break
         }
 
-        if let game = session.game, gameExited() {
+        if let game = session.candidate, gameExited() {
             session = .ended
             Log.detector.notice(
                 "\(game.name, privacy: .public) (pid \(game.processIdentifier, privacy: .public)) exited while gamepolicyd still reports \(String(describing: policy), privacy: .public)"

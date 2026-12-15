@@ -9,6 +9,7 @@ private let otherGame = GameIdentity(bundleIdentifier: "com.example.other", name
 private let java = GameIdentity(bundleIdentifier: nil, name: "java", processIdentifier: 103)
 private let finder = GameIdentity(bundleIdentifier: "com.apple.finder", name: "Finder", processIdentifier: 104)
 private let browser = GameIdentity(bundleIdentifier: "com.example.browser", name: "Browser", processIdentifier: 105)
+private let launcher = GameIdentity(bundleIdentifier: "com.example.launcher", name: "Launcher", processIdentifier: 106)
 private let gameHush = GameIdentity(bundleIdentifier: AppInfo.bundleIdentifier, name: "GameHush", processIdentifier: ownPID)
 
 /// A pretend Mac: what gamepolicyd reports, which app is in front and which processes exist.
@@ -101,8 +102,18 @@ private func playing(_ app: GameIdentity = game) -> FakeMac {
     _ = mac.recheck()
     mac.launch(app)
     _ = mac.post(2)
-    let state = mac.post(1)
-    #expect(state == .active(app))
+    #expect(mac.post(1) == .active(nil))
+    #expect(mac.wait(1000) == .active(app))
+    return mac
+}
+
+/// A Mac where the player has just come back to `game` from a pause. The second look is still due.
+private func returning(to app: GameIdentity = game) -> FakeMac {
+    var mac = playing(app)
+    #expect(mac.switchTo(finder) == nil)
+    #expect(mac.post(2) == .paused(app))
+    #expect(mac.switchTo(app) == nil)
+    #expect(mac.post(1) == .active(app), "named at once: it is the game settled before")
     return mac
 }
 
@@ -236,15 +247,16 @@ struct GameModeResolverTests {
         #expect(mac.switchTo(finder) == .inactive)
         #expect(mac.post(2) == .paused(nil))
         #expect(mac.switchTo(game) == nil)
-        #expect(mac.post(1) == .active(game))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(game))
     }
 
     @Test func aPostedOnNeedsNoWindowCheck() {
         var mac = FakeMac()
         _ = mac.recheck()
         mac.launch(game)
-        #expect(mac.post(1) == .active(game))
-        #expect(mac.wait(1000) == nil)
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(game))
         #expect(mac.recheck() == nil)
         #expect(mac.windowChecks == 0)
     }
@@ -255,7 +267,8 @@ struct GameModeResolverTests {
         #expect(mac.recheck() == .inactive)
         mac.launch(game)
         #expect(mac.post(2) == .paused(nil))
-        #expect(mac.post(1) == .active(game))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(game))
     }
 
     @Test func aConfirmedSessionDoesNotCheckWindowsAgain() {
@@ -280,7 +293,8 @@ struct GameModeResolverTests {
 
         mac.launch(game)
         #expect(mac.post(2) == .paused(nil), "the app in front during a pause is never taken for the game")
-        #expect(mac.post(1) == .active(game))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(game))
 
         mac.frontmost = finder
         #expect(mac.recheck() == nil, "the activation is read before gamepolicyd's pause arrives")
@@ -346,7 +360,8 @@ struct GameModeResolverTests {
         if nextPostsPauseFirst {
             #expect(mac.post(2) == nil, "still inactive: no game is known to be running")
         }
-        #expect(mac.post(1) == .active(otherGame))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(otherGame))
         mac.frontmost = finder
         #expect(mac.post(2) == .paused(otherGame))
         #expect(mac.exit(otherGame) == .inactive)
@@ -396,7 +411,8 @@ struct GameModeResolverTests {
         #expect(mac.recheck() == nil, "Finder may be in front for a moment before the pause arrives")
         #expect(mac.post(2) == .paused(nil))
         mac.frontmost = game
-        #expect(mac.post(1) == .active(game))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(game))
     }
 
     @Test func aGameAlreadyGoneWhenNamedIsNotActive() {
@@ -446,7 +462,8 @@ struct GameModeResolverTests {
 
         #expect(mac.switchTo(browser) == nil, "the leftover reading is not trusted")
         #expect(mac.switchTo(game) == nil)
-        #expect(mac.post(1) == .active(game))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(game))
     }
 
     @Test(arguments: [game, java])
@@ -465,7 +482,7 @@ struct GameModeResolverTests {
         var mac = FakeMac()
         _ = mac.switchTo(browser)
         mac.running.insert(app.processIdentifier)
-        #expect(mac.post(1) == .active(browser))
+        #expect(mac.post(1) == .active(nil))
         #expect(mac.switchTo(app) == nil)
         #expect(mac.wait(1000) == .active(app))
         #expect(mac.exit(app) == .inactive, "the browser is still running")
@@ -500,7 +517,7 @@ struct GameModeResolverTests {
     /// The player leaves so soon before the second look that gamepolicyd has not posted the pause yet.
     @Test(arguments: [0, 500, 980], [browser, finder])
     func leavingWithinTheSecondKeepsTheGame(after delay: Int, next: GameIdentity) {
-        var mac = playing()
+        var mac = returning()
         #expect(mac.wait(delay) == nil)
         #expect(mac.switchTo(next) == nil)
         #expect(mac.wait(50) == nil)
@@ -510,7 +527,7 @@ struct GameModeResolverTests {
     }
 
     @Test func aPauseReadBeforeTheAppSwitchCallsOffTheSecondLook() {
-        var mac = playing()
+        var mac = returning()
         #expect(mac.wait(500) == nil)
         #expect(mac.post(2) == .paused(game))
         #expect(mac.switchTo(browser) == nil)
@@ -520,7 +537,7 @@ struct GameModeResolverTests {
 
     @Test(arguments: [true, false])
     func anOffWithinTheSecondCallsOffTheSecondLook(switchFirst: Bool) {
-        var mac = playing()
+        var mac = returning()
         if switchFirst {
             #expect(mac.switchTo(browser) == nil)
             #expect(mac.post(0) == .inactive)
@@ -535,12 +552,13 @@ struct GameModeResolverTests {
     @Test func anotherOnWithinTheSecondStartsTheWaitAgain() {
         var mac = FakeMac()
         _ = mac.switchTo(browser)
-        #expect(mac.post(1) == .active(browser))
+        #expect(mac.post(1) == .active(nil))
         #expect(mac.wait(900) == nil)
         mac.launch(game)
-        #expect(mac.post(1) == .active(game), "the new post names the game at once")
+        #expect(mac.post(1) == nil)
         #expect(mac.secondLookDue == 1000)
-        #expect(mac.wait(1000) == nil)
+        #expect(mac.wait(999) == nil)
+        #expect(mac.wait(1) == .active(game))
     }
 
     @Test func aPauseAndAnotherOnWithinTheSecondStartTheWaitAgain() {
@@ -560,7 +578,10 @@ struct GameModeResolverTests {
     /// A game that crashes at once leaves the launcher in front. gamepolicyd may miss the "off".
     @Test(arguments: [true, false])
     func theAppBehindAGameThatQuitWithinTheSecondIsNotTheGame(exitNoticed: Bool) {
-        var mac = playing()
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.launch(game)
+        #expect(mac.post(1) == .active(nil))
         mac.running.insert(browser.processIdentifier)
         mac.running.remove(game.processIdentifier)
         mac.frontmost = browser
@@ -572,6 +593,89 @@ struct GameModeResolverTests {
             #expect(mac.wait(1000) == .inactive)
         }
         #expect(mac.recheck() == nil)
+    }
+
+    // MARK: Naming the game
+
+    @Test(arguments: [game, java])
+    func aPostedOnNamesTheGameOnlyAtTheSecondLook(app: GameIdentity) {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.launch(app)
+        #expect(mac.post(1) == .active(nil), "the app in front may still be the wrong one")
+        #expect(mac.wait(999) == nil)
+        #expect(mac.wait(1) == .active(app))
+    }
+
+    /// The reported bug: a launcher is in front when gamepolicyd posts "on" for the game it opened.
+    @Test func aLauncherInFrontWhenGameModeTurnsOnIsNeverNamed() {
+        var mac = FakeMac()
+        #expect(mac.switchTo(launcher) == .inactive)
+        mac.running.insert(game.processIdentifier)
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.switchTo(game) == nil)
+        #expect(mac.wait(1000) == .active(game))
+        mac.frontmost = finder
+        #expect(mac.post(2) == .paused(game))
+        #expect(mac.exit(launcher) == nil, "the launcher is not watched")
+        #expect(mac.exit(game) == .inactive)
+    }
+
+    /// The reported bug: the player comes back to the game from a browser, and NSWorkspace still
+    /// has the browser in front when gamepolicyd posts "on".
+    @Test func comingBackFromAnotherAppNeverNamesThatApp() {
+        var mac = playing()
+        #expect(mac.switchTo(browser) == nil)
+        #expect(mac.post(2) == .paused(game))
+        #expect(mac.post(1) == .active(nil), "not the browser")
+        #expect(mac.switchTo(game) == nil)
+        #expect(mac.wait(1000) == .active(game))
+        #expect(mac.exit(browser) == nil)
+    }
+
+    @Test func aPauseNamesOnlyASettledGame() {
+        var mac = playing()
+        #expect(mac.switchTo(browser) == nil)
+        #expect(mac.post(2) == .paused(game))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.post(2) == .paused(nil), "the browser is not settled")
+        #expect(mac.switchTo(game) == nil)
+        #expect(mac.post(1) == .active(game), "the game settled before keeps its name")
+    }
+
+    @Test(arguments: [UInt64(0), 2])
+    func aPauseOrAnOffBeforeTheSecondLookNamesNoGame(state: UInt64) {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.launch(game)
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.post(state) == (state == 0 ? .inactive : .paused(nil)))
+        #expect(mac.wait(1000) == nil)
+
+        #expect(mac.post(1) == .active(nil), "still not settled")
+        #expect(mac.wait(1000) == .active(game))
+    }
+
+    @Test(arguments: [finder, gameHush, nil])
+    func anUnsettledGameIsDroppedWhenTheSecondLookFindsNothing(inFront front: GameIdentity?) {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.launch(game)
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.switchTo(front) == nil)
+        #expect(mac.wait(1000) == .inactive)
+        #expect(mac.resolver.needsPolling == false)
+    }
+
+    /// The game is named only at the second look, but its process is watched from the first.
+    @Test func theAppTakenForTheGameIsWatchedBeforeItIsNamed() {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.launch(game)
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.post(2) == .paused(nil))
+        #expect(mac.exit(game) == .inactive)
+        #expect(mac.resolver.needsPolling == false)
     }
 
     // MARK: Several games
@@ -591,7 +695,8 @@ struct GameModeResolverTests {
         var mac = playing()
         mac.launch(otherGame)
         #expect(mac.post(2) == .paused(game), "the new game is in front but a pause names nothing")
-        #expect(mac.post(1) == .active(otherGame))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(otherGame))
         #expect(mac.exit(game) == nil, "the old game's exit does not end the new one's session")
         #expect(mac.post(0) == .inactive)
     }
@@ -603,7 +708,8 @@ struct GameModeResolverTests {
         #expect(mac.post(2) == nil, "the other game's pause is not a reason to keep anything applied")
 
         mac.frontmost = otherGame
-        #expect(mac.post(1) == .active(otherGame))
+        #expect(mac.post(1) == .active(nil))
+        #expect(mac.wait(1000) == .active(otherGame))
     }
 
     // MARK: Failures and polling
