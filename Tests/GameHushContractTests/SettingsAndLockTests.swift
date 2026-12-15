@@ -3,45 +3,59 @@ import GameHushCore
 import GameHushEngine
 import Testing
 
-/// `UserDefaultsSettings` in a throwaway preferences domain, never the app's own.
-@Suite final class UserDefaultsSettingsTests {
-    private let suiteName = "GameHushContractTests.\(UUID().uuidString)"
-
-    deinit {
-        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
-    }
-
+/// `UserDefaultsSettings` in throwaway preferences domains, never the app's own.
+@Suite struct UserDefaultsSettingsTests {
     @Test func anUntouchedActionIsEnabledAndAutomationIsNotPaused() {
-        let settings = UserDefaultsSettings(suiteName: suiteName)
-        #expect(settings.isActionEnabled(.shortcut))
-        #expect(settings.isActionEnabled(ActionID(rawValue: "never-seen")))
-        #expect(!settings.isAutomationPaused())
+        withThrowawayDomain { domain in
+            let settings = UserDefaultsSettings(suiteName: domain)
+            #expect(settings.isActionEnabled(.shortcut))
+            #expect(settings.isActionEnabled(ActionID(rawValue: "never-seen")))
+            #expect(!settings.isAutomationPaused())
+        }
     }
 
     @Test func choicesAreKeptPerActionAndOutliveTheInstance() {
-        let settings = UserDefaultsSettings(suiteName: suiteName)
-        settings.setAction(.scripts, enabled: false)
-        settings.setAutomationPaused(true)
+        withThrowawayDomain { domain in
+            let settings = UserDefaultsSettings(suiteName: domain)
+            settings.setAction(.scripts, enabled: false)
+            settings.setAutomationPaused(true)
 
-        let later = UserDefaultsSettings(suiteName: suiteName)
-        #expect(!later.isActionEnabled(.scripts))
-        #expect(later.isActionEnabled(.shortcut))
-        #expect(later.isAutomationPaused())
+            let later = UserDefaultsSettings(suiteName: domain)
+            #expect(!later.isActionEnabled(.scripts))
+            #expect(later.isActionEnabled(.shortcut))
+            #expect(later.isAutomationPaused())
 
-        later.setAction(.scripts, enabled: true)
-        later.setAutomationPaused(false)
-        #expect(settings.isActionEnabled(.scripts))
-        #expect(!settings.isAutomationPaused())
+            later.setAction(.scripts, enabled: true)
+            later.setAutomationPaused(false)
+            #expect(settings.isActionEnabled(.scripts))
+            #expect(!settings.isAutomationPaused())
+        }
     }
 
-    @Test func differentSuitesDoNotShareChoices() {
-        let otherName = "GameHushContractTests.\(UUID().uuidString)"
-        defer { UserDefaults(suiteName: otherName)?.removePersistentDomain(forName: otherName) }
-
-        UserDefaultsSettings(suiteName: suiteName).setAction(.scripts, enabled: false)
-
-        #expect(UserDefaultsSettings(suiteName: otherName).isActionEnabled(.scripts))
+    @Test func differentDomainsDoNotShareChoices() {
+        withThrowawayDomain { first in
+            withThrowawayDomain { second in
+                UserDefaultsSettings(suiteName: first).setAction(.scripts, enabled: false)
+                #expect(UserDefaultsSettings(suiteName: second).isActionEnabled(.scripts))
+            }
+        }
     }
+}
+
+/// Runs `body` with a new domain name, then deletes the domain and its file in
+/// ~/Library/Preferences, also when the test fails. `removePersistentDomain` alone empties a
+/// domain but leaves the file, and so does `defaults delete`.
+private func withThrowawayDomain(_ body: (String) -> Void) {
+    let domain = "GameHushContractTests.\(UUID().uuidString)"
+    defer {
+        let defaults = Process()
+        defaults.executableURL = URL(filePath: "/usr/bin/defaults")
+        defaults.arguments = ["delete", domain]
+        defaults.standardError = FileHandle.nullDevice
+        if (try? defaults.run()) != nil { defaults.waitUntilExit() }
+        try? FileManager.default.removeItem(at: URL.libraryDirectory.appending(path: "Preferences/\(domain).plist"))
+    }
+    body(domain)
 }
 
 /// `InstanceLock` against a second, real process: `/usr/bin/lockf`, which uses flock(2). On
