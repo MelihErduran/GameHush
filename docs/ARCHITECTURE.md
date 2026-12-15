@@ -61,7 +61,7 @@ An "on" that is only *read*, for example at launch, may be left over from a miss
 
 The app starts `gamehush-guard` before it first turns the shortcut off, and starts a new one at once if the guard dies. If the new one is not ready within two seconds, or dies within a minute, the guard counts as lost: the shortcut comes back on, and no guard is started until the shortcut is next turned off.
 
-When the app exits for any reason, the guard turns the shortcut back on and exits. It uses the snapshot in the session file if there is one. If the file is missing, unreadable or does not list the shortcut, it undoes without a snapshot, which changes nothing after a clean quit and leaves the shortcut off if the user's saved setting is off. It never writes to the session file, so the next launch still runs the "off" scripts.
+When the app exits for any reason, the guard turns the shortcut back on and exits. It uses the snapshot in the session file if there is one. If the file is missing, unreadable or does not list the shortcut, it undoes without a snapshot, which leaves the shortcut off if the user's saved setting is off. After a clean quit this changes nothing, unless another program turned the live shortcut off without saving that. It never writes to the session file, so the next launch still runs the "off" scripts.
 
 If the app and the guard are both killed, the shortcut stays off until GameHush next starts.
 

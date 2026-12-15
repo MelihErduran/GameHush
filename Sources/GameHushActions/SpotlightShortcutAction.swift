@@ -75,12 +75,12 @@ public struct SpotlightShortcutAction: Action {
                 return
             }
         }
-        let wasOn: Bool
+        // Only for the log, so a failure here must not keep the shortcut from being turned on. That is
+        // done either way, in case WindowServer has yet to handle a request to turn it off that the
+        // app sent just before it died.
+        let wasOn = (try? hotKeys.isEnabled(.spotlightSearch)) ?? false
         let code: Int32
         do {
-            // Only for the log. The shortcut is turned on either way, in case WindowServer has yet to
-            // handle a request to turn it off that the app sent just before it died.
-            wasOn = try hotKeys.isEnabled(.spotlightSearch)
             code = try hotKeys.setEnabled(.spotlightSearch, true)
         } catch SpotlightShortcutError.unavailable(let detail) {
             // Without the switch, nothing in this login session can have turned the shortcut off:
