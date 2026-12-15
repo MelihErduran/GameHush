@@ -52,6 +52,9 @@ private func isGone(_ pid: pid_t) -> Bool {
 private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Example Game", processIdentifier: 1)
 
 @Suite struct HookRunnerTests {
+    /// For scripts that are meant to time out. Long enough for a shell to start on a busy machine;
+    /// otherwise the script is stopped before it has set up what the test checks.
+    private static let shortTimeout: Duration = .seconds(3)
     private let fast = HookRunner(timeout: .seconds(10), killGracePeriod: .milliseconds(300))
 
     @Test func runsExecutableFilesInByteOrderOfTheirNames() async throws {
@@ -140,13 +143,13 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
         defer { folder.remove() }
         try folder.add("1-hangs", #"sleep 60 & echo $! > "$OUT/child"; sleep 60"#)
         try folder.add("2-next", #"touch "$OUT/next""#)
-        let runner = HookRunner(timeout: .milliseconds(500), killGracePeriod: .seconds(5))
+        let runner = HookRunner(timeout: Self.shortTimeout, killGracePeriod: .seconds(5))
 
         let start = ContinuousClock.now
         let results = await runner.run(.on, in: folder.hooks, game: game)
         #expect(results.map(\.outcome) == [.timedOut, .exited(status: 0)])
         // Everything in the group obeyed SIGTERM, so the grace period was not used up.
-        #expect(ContinuousClock.now - start < .seconds(4))
+        #expect(ContinuousClock.now - start < Self.shortTimeout + .seconds(4))
         let child = try #require(folder.pid("child"))
         try await eventually("the child is gone") { isGone(child) }
     }
@@ -155,7 +158,7 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
         let folder = try ScriptFolder()
         defer { folder.remove() }
         try folder.add("tidy", #"trap 'echo cleaned > "$OUT/term"; exit 0' TERM; sleep 60"#)
-        let runner = HookRunner(timeout: .milliseconds(500), killGracePeriod: .seconds(5))
+        let runner = HookRunner(timeout: Self.shortTimeout, killGracePeriod: .seconds(5))
         let results = await runner.run(.on, in: folder.hooks, game: game)
         #expect(results.map(\.outcome) == [.timedOut])
         #expect(folder.evidence("term") == "cleaned\n")
@@ -168,7 +171,7 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
         let folder = try ScriptFolder()
         defer { folder.remove() }
         try folder.add("tidy", #"trap 'echo cleaned > "$OUT/term"; exit 0' TERM; sleep 60"#)
-        let runner = HookRunner(timeout: .milliseconds(500), killGracePeriod: .seconds(5))
+        let runner = HookRunner(timeout: Self.shortTimeout, killGracePeriod: .seconds(5))
 
         let previous = signal(SIGTERM, SIG_IGN)
         defer { signal(SIGTERM, previous) }
@@ -176,14 +179,14 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
         let results = await runner.run(.on, in: folder.hooks, game: game)
         #expect(results.map(\.outcome) == [.timedOut])
         #expect(folder.evidence("term") == "cleaned\n")
-        #expect(ContinuousClock.now - start < .seconds(4), "SIGTERM alone ended it, no SIGKILL after the grace period")
+        #expect(ContinuousClock.now - start < Self.shortTimeout + .seconds(4), "SIGTERM alone ended it, no SIGKILL after the grace period")
     }
 
     @Test func aChildIgnoringSigtermIsKilled() async throws {
         let folder = try ScriptFolder()
         defer { folder.remove() }
         try folder.add("stubborn-child", #"sh -c 'trap "" TERM; echo $$ > "$1/child"; exec sleep 60' - "$OUT" & sleep 60"#)
-        let runner = HookRunner(timeout: .milliseconds(500), killGracePeriod: .milliseconds(500))
+        let runner = HookRunner(timeout: Self.shortTimeout, killGracePeriod: .milliseconds(500))
 
         let results = await runner.run(.on, in: folder.hooks, game: game)
         #expect(results.map(\.outcome) == [.timedOut])
@@ -195,12 +198,12 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
         let folder = try ScriptFolder()
         defer { folder.remove() }
         try folder.add("stubborn", #"trap '' TERM; echo $$ > "$OUT/child"; sleep 60"#)
-        let runner = HookRunner(timeout: .milliseconds(500), killGracePeriod: .milliseconds(500))
+        let runner = HookRunner(timeout: Self.shortTimeout, killGracePeriod: .milliseconds(500))
 
         let start = ContinuousClock.now
         let results = await runner.run(.on, in: folder.hooks, game: game)
         #expect(results.map(\.outcome) == [.timedOut])
-        #expect(ContinuousClock.now - start >= .seconds(1), "waited for the grace period before SIGKILL")
+        #expect(ContinuousClock.now - start >= Self.shortTimeout + .milliseconds(500), "waited for the grace period before SIGKILL")
         let pid = try #require(folder.pid("child"))
         #expect(isGone(pid))
     }
