@@ -19,11 +19,11 @@ enum PolicyState: Hashable, Sendable {
 /// gamepolicyd says whether Game Mode is on but not for which process, and it has been seen to miss
 /// an "off". So the game is identified here and its process is checked on every update:
 ///
-/// - The game is the frontmost app at the moment gamepolicyd reports "on" afresh, because only then
-///   is it certain to be in front and full screen. A pause never identifies anything: the app in
-///   front during a pause is not the game.
+/// - The game is the frontmost app at the moment gamepolicyd reports "on" afresh: in a notification,
+///   or in a reading that was something else before. Game Mode turns on only for the app in front
+///   and full screen. A pause never identifies anything: the app in front then is not the game.
 /// - Once the identified game's process is gone, the state is `.inactive` whatever gamepolicyd says,
-///   until gamepolicyd reports "off" or reports "on" afresh for the next game.
+///   until gamepolicyd reports "off", or "on" afresh for the next game.
 struct GameModeResolver {
     private let ownProcessIdentifier: Int32
     private let ownBundleIdentifier: String
