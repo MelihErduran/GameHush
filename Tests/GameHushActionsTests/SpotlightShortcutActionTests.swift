@@ -17,10 +17,11 @@ import Testing
 
     // MARK: captureState
 
-    @Test func captureStateRecordsTheShortcutWhenItIsOn() async throws {
-        let hotKeys = FakeHotKeys(log: log)
+    @Test(arguments: [(nil, "missing"), (true, "true"), (false, "false")] as [(Bool?, String)])
+    func captureStateRecordsTheShortcutAndTheSavedSetting(saved: Bool?, recorded: String) async throws {
+        let hotKeys = FakeHotKeys(log: log) { $0.saved[64] = saved }
         let snapshot = try await makeAction(hotKeys: hotKeys).captureState()
-        #expect(snapshot == ActionSnapshot(values: ["symbolicHotKey": "64"]))
+        #expect(snapshot == ActionSnapshot(values: ["symbolicHotKey": "64", "savedEnabled": recorded]))
         #expect(hotKeys.state.withLock { $0.setCalls }.isEmpty)
     }
 
@@ -99,6 +100,46 @@ import Testing
         try await makeAction(hotKeys: hotKeys).deactivate(context, restoring: ActionSnapshot())
         #expect(hotKeys.live64 == false)
         #expect(hotKeys.state.withLock { $0.setCalls }.isEmpty)
+    }
+
+    /// Only a change to "off" since capture is the user's choice; with no snapshot, or one written
+    /// before the saved setting was recorded, "off" now is enough.
+    @Test(arguments: [
+        (ActionSnapshot(values: ["symbolicHotKey": "64", "savedEnabled": "false"]), true),
+        (ActionSnapshot(values: ["symbolicHotKey": "64", "savedEnabled": "true"]), false),
+        (ActionSnapshot(values: ["symbolicHotKey": "64", "savedEnabled": "missing"]), false),
+        (ActionSnapshot(values: ["symbolicHotKey": "64"]), false),
+        (nil, false),
+    ] as [(ActionSnapshot?, Bool)])
+    func deactivateComparesTheSavedOffWithCapture(snapshot: ActionSnapshot?, turnsOn: Bool) async throws {
+        let hotKeys = FakeHotKeys(log: log) {
+            $0.live[64] = false
+            $0.saved[64] = false
+        }
+        try await makeAction(hotKeys: hotKeys).deactivate(context, restoring: snapshot)
+        #expect(hotKeys.live64 == turnsOn)
+    }
+
+    /// A saved "off" that was never applied, for example by `defaults write`, while the shortcut
+    /// was on: the game must not leave it off.
+    @Test func aSavedOffFromBeforeTheGameDoesNotKeepTheShortcutOff() async throws {
+        let hotKeys = FakeHotKeys(log: log) { $0.saved[64] = false }
+        let action = makeAction(hotKeys: hotKeys)
+        let snapshot = try #require(try await action.captureState())
+        try await action.activate(context)
+        #expect(hotKeys.live64 == false)
+        try await action.deactivate(context, restoring: snapshot)
+        #expect(hotKeys.live64)
+    }
+
+    @Test func aSavedOffChosenDuringTheGameKeepsTheShortcutOff() async throws {
+        let hotKeys = FakeHotKeys(log: log)
+        let action = makeAction(hotKeys: hotKeys)
+        let snapshot = try #require(try await action.captureState())
+        try await action.activate(context)
+        hotKeys.state.withLock { $0.saved[64] = false }
+        try await action.deactivate(context, restoring: snapshot)
+        #expect(hotKeys.live64 == false)
     }
 
     @Test func deactivateReadsTheSavedSettingEachTime() async throws {

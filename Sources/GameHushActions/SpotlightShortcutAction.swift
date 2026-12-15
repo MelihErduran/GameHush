@@ -18,6 +18,11 @@ public struct SpotlightShortcutAction: Action {
     private let crashGuard: any CrashGuarding
     private let hotKeys: any SymbolicHotKeySystem
 
+    private static let hotKeyKey = "symbolicHotKey"
+    /// The user's saved `enabled` flag at capture: "true", "false" or "missing".
+    static let savedEnabledKey = "savedEnabled"
+    static let noSavedSetting = "missing"
+
     public init(crashGuard: any CrashGuarding) {
         self.init(crashGuard: crashGuard, hotKeys: SkyLightHotKeys())
     }
@@ -32,9 +37,13 @@ public struct SpotlightShortcutAction: Action {
             Log.actions.info("Spotlight shortcut is already off, so GameHush leaves it to the user")
             return nil
         }
-        // Undoing needs nothing beyond knowing the shortcut was on. The value makes session.json
-        // readable in bug reports.
-        return ActionSnapshot(values: ["symbolicHotKey": String(SymbolicHotKey.spotlightSearch.rawValue)])
+        // The saved setting lets `deactivate` tell a choice made during the game from one that was
+        // already saved, but not applied, before it.
+        let saved = hotKeys.savedEnabledSetting(for: .spotlightSearch)
+        return ActionSnapshot(values: [
+            Self.hotKeyKey: String(SymbolicHotKey.spotlightSearch.rawValue),
+            Self.savedEnabledKey: saved.map { String($0) } ?? Self.noSavedSetting,
+        ])
     }
 
     public func activate(_ context: ActionContext) async throws {
@@ -55,9 +64,15 @@ public struct SpotlightShortcutAction: Action {
 
     public func deactivate(_ context: ActionContext, restoring snapshot: ActionSnapshot?) async throws {
         if hotKeys.savedEnabledSetting(for: .spotlightSearch) == false {
-            // The user switched it off in System Settings since GameHush turned it off.
-            Log.actions.info("Spotlight shortcut is turned off in System Settings, so it stays off")
-            return
+            if snapshot?.values[Self.savedEnabledKey] == "false" {
+                // Saved as off while the shortcut was on, before the game: not a choice made since.
+                Log.actions.info("Spotlight shortcut was saved as off before the game too; turning it back on")
+            } else {
+                // The user switched it off in System Settings since GameHush turned it off. Also
+                // the answer without a snapshot, or with one written before this value existed.
+                Log.actions.info("Spotlight shortcut is turned off in System Settings, so it stays off")
+                return
+            }
         }
         let code: Int32
         do {

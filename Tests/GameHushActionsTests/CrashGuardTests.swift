@@ -190,6 +190,21 @@ import Testing
         #expect(hotKeys.live64)
     }
 
+    @Test func turnsItBackOnWhenItWasSavedAsOffBeforeTheGame() async {
+        let hotKeys = FakeHotKeys {
+            $0.live[64] = false
+            $0.saved[64] = false
+        }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        var record = Self.record([SpotlightShortcutAction.id])
+        record.actions[SpotlightShortcutAction.id]?.snapshot = ActionSnapshot(values: [
+            "symbolicHotKey": "64", "savedEnabled": "false",
+        ])
+        let (restorer, _) = restorer(.record(record), action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.live64)
+    }
+
     @Test func leavesItOffWhenTheUserTurnedItOffMeanwhile() async {
         let hotKeys = FakeHotKeys {
             $0.live[64] = false
