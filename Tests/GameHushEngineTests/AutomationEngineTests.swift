@@ -162,8 +162,6 @@ private struct Harness {
         // Other events do not bring it back.
         await h.engine.setAutomationPaused(true)
         await h.engine.setAutomationPaused(false)
-        await h.engine.setAction(h.quick.id, enabled: false)
-        await h.engine.setAction(h.quick.id, enabled: true)
         try await letOtherTasksRun()
         #expect(h.quick.callNames == ["capture", "activate", "deactivate"])
 
@@ -251,6 +249,127 @@ private struct Harness {
         h.detector.send(.active(gameB))
         try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate", "deactivate", "capture", "activate"])
         try await h.waitUntilApplied(h.quick)
+        #expect(h.clock.sleeperCount == 0)
+        await h.engine.shutdown()
+    }
+
+    // MARK: - Errors
+
+    @Test func switchingOffClearsAnApplyErrorAndSwitchingOnTriesAgain() async throws {
+        let h = Harness()
+        h.quick.configure { $0.activateErrors = [FakeError()] }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        #expect(await h.status(of: h.quick).lastError != nil)
+
+        await h.engine.setAction(h.quick.id, enabled: false)
+        #expect(await h.status(of: h.quick).lastError == nil)
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate"])
+
+        await h.engine.setAction(h.quick.id, enabled: true)
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate", "capture", "activate"])
+        #expect(h.quick.calls.last == .activate(ActionContext(game: gameA, trigger: .actionToggled)))
+        #expect(await h.status(of: h.quick).isApplied)
+        await h.engine.shutdown()
+    }
+
+    @Test func switchingOnTriesAgainAfterANilSnapshot() async throws {
+        let h = Harness()
+        h.quick.configure { $0.snapshot = nil }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForCalls(h.quick, ["capture"])
+        h.quick.configure { $0.snapshot = original }
+        await h.engine.setAction(h.quick.id, enabled: false)
+        await h.engine.setAction(h.quick.id, enabled: true)
+        #expect(h.quick.callNames == ["capture", "capture", "activate"])
+        await h.engine.shutdown()
+    }
+
+    @Test func restoreEverythingClearsAnApplyErrorOnceTheActionIsUndone() async throws {
+        let h = Harness()
+        h.quick.configure { $0.activateErrors = [FakeError()] }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.slow)
+        #expect(await h.status(of: h.quick).lastError != nil, "still shown after the game")
+
+        await h.engine.restoreEverything()
+        #expect(await h.status(of: h.quick).lastError == nil)
+        await h.engine.shutdown()
+    }
+
+    @Test func restoreEverythingShowsAFailedUndoUntilItSucceeds() async throws {
+        let h = Harness()
+        h.quick.configure { $0.activateErrors = [FakeError()] }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+
+        h.quick.configure { $0.deactivateFailures = 1 }
+        await h.engine.restoreEverything()
+        #expect(await h.status(of: h.quick).lastError?.hasPrefix("Could not undo") == true)
+
+        try await h.waitForSleepers(1)
+        h.clock.advance(by: .seconds(1))
+        try await eventually("error cleared") { await h.status(of: h.quick).lastError == nil }
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate", "deactivate", "deactivate"])
+        await h.engine.shutdown()
+    }
+
+    @Test func anErrorFromAFailingUndoStaysWhateverTheUserSwitches() async throws {
+        let h = Harness()
+        try await h.startInGame()
+        h.quick.configure { $0.deactivateFailures = 100 }
+        await h.engine.setAction(h.quick.id, enabled: false)
+        let error = await h.status(of: h.quick).lastError
+        #expect(error?.hasPrefix("Could not undo") == true)
+
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.slow)
+        await h.engine.setAction(h.quick.id, enabled: true)
+        #expect(await h.status(of: h.quick).lastError == error)
+        await h.engine.setAction(h.quick.id, enabled: false)
+        #expect(await h.status(of: h.quick).lastError == error)
+        await h.engine.restoreEverything()
+        #expect(await h.status(of: h.quick).lastError == error)
+        await h.engine.shutdown()
+    }
+
+    @Test func anApplyErrorIsShownAgainOnceAFailedUndoSucceeded() async throws {
+        let h = Harness()
+        h.quick.configure {
+            $0.activateErrors = [FakeError(message: "no guard")]
+            $0.deactivateFailures = 1
+        }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForSleepers(1)
+        #expect(await h.status(of: h.quick).lastError?.hasPrefix("Could not undo") == true)
+        h.clock.advance(by: .seconds(1))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate", "deactivate"])
+        try await eventually("the first error is back") {
+            await h.status(of: h.quick).lastError?.contains("no guard") == true
+        }
+        await h.engine.shutdown()
+    }
+
+    /// Switching on counts as wanting the action again, so a failed undo does not wait for its timer.
+    @Test func switchingOnAfterAFailedApplyAndUndoUndoesAtOnceAndTriesAgain() async throws {
+        let h = Harness()
+        h.quick.configure {
+            $0.activateErrors = [FakeError()]
+            $0.deactivateFailures = 1
+        }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForSleepers(1)
+        await h.engine.setAction(h.quick.id, enabled: true)
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate", "deactivate", "capture", "activate"])
+        #expect(await h.status(of: h.quick).lastError == nil)
         #expect(h.clock.sleeperCount == 0)
         await h.engine.shutdown()
     }

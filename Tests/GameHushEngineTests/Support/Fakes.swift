@@ -93,6 +93,7 @@ final class FakeAction: Action, Sendable {
     struct Behavior: Sendable {
         var snapshot: ActionSnapshot? = ActionSnapshot(values: ["state": "original"])
         var captureError: FakeError?
+        var captureGate: Gate?
         /// Each `activate` takes the first element, if any, and throws it.
         var activateErrors: [FakeError] = []
         /// The number of upcoming `deactivate` calls that throw.
@@ -115,6 +116,7 @@ final class FakeAction: Action, Sendable {
     let descriptor: ActionDescriptor
     private let state = Mutex(State())
     private let events: EventLog?
+    private let messages = AsyncStream.makeStream(of: String.self)
 
     init(_ id: String, pauseBehavior: PauseBehavior = .undoImmediately, events: EventLog? = nil) {
         self.descriptor = ActionDescriptor(id: ActionID(rawValue: id), title: id, pauseBehavior: pauseBehavior)
@@ -139,9 +141,20 @@ final class FakeAction: Action, Sendable {
         calls.filter { $0.name == name }.count
     }
 
+    func interruptions() -> AsyncStream<String> {
+        events?.append("\(id) interruptions")
+        return messages.stream
+    }
+
+    /// Reports that the action cannot stay applied.
+    func interrupt(_ message: String) {
+        messages.continuation.yield(message)
+    }
+
     func captureState() async throws -> ActionSnapshot? {
         let behavior = begin(.capture)
         defer { end(.capture) }
+        try await behavior.captureGate?.wait(honoringCancellation: false)
         if let error = behavior.captureError { throw error }
         return behavior.snapshot
     }
@@ -225,7 +238,8 @@ final class MemoryStore: SessionStoring, Sendable {
     private struct State {
         var contents: Contents
         var failSaves = false
-        var saveCount = 0
+        var failClears = false
+        var attemptCount = 0
     }
 
     private let state: Mutex<State>
@@ -238,10 +252,16 @@ final class MemoryStore: SessionStoring, Sendable {
     var record: SessionRecord? {
         if case .record(let record) = contents { record } else { nil }
     }
-    var saveCount: Int { state.withLock { $0.saveCount } }
+    /// Saves and clears, including the ones that failed.
+    var attemptCount: Int { state.withLock { $0.attemptCount } }
 
+    /// A full disk fails saves only: deleting a file still works.
     func setFailSaves(_ fail: Bool) {
         state.withLock { $0.failSaves = fail }
+    }
+
+    func setFailClears(_ fail: Bool) {
+        state.withLock { $0.failClears = fail }
     }
 
     func load() -> SessionLoadResult {
@@ -254,14 +274,18 @@ final class MemoryStore: SessionStoring, Sendable {
 
     func save(_ record: SessionRecord) throws {
         try state.withLock { state in
+            state.attemptCount += 1
             if state.failSaves { throw FakeError(message: "disk full") }
             state.contents = .record(record)
-            state.saveCount += 1
         }
     }
 
     func clear() throws {
-        state.withLock { $0.contents = .none }
+        try state.withLock { state in
+            state.attemptCount += 1
+            if state.failClears { throw FakeError(message: "cannot delete") }
+            state.contents = .none
+        }
     }
 }
 

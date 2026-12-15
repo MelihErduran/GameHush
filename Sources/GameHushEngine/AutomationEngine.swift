@@ -111,6 +111,9 @@ public actor AutomationEngine: AutomationControlling {
         }
         settings.setAction(id, enabled: enabled)
         slot.isEnabled = enabled
+        // Either way the user has dealt with what went wrong, so switching it on tries again.
+        slot.applyError = nil
+        slot.isSkippedUntilNextActive = false
         update(slot, because: .actionToggled)
         publish()
         await settle([slot])
@@ -326,12 +329,12 @@ public actor AutomationEngine: AutomationControlling {
         do {
             snapshot = try await slot.action.captureState()
         } catch {
-            fail(slot, "Could not read the current state: \(describe(error))", applying: true)
+            applyingFailed(slot, "Could not read the current state: \(describe(error))")
             return
         }
         guard let snapshot else {
             Log.engine.notice("\(slot.id, privacy: .public) is already in place; leaving it alone")
-            slot.isSkippedUntilNextActive = true
+            skipUntilNextActive(slot)
             return
         }
         // Nothing has changed yet, so if it is no longer wanted, stopping here is enough.
@@ -339,7 +342,7 @@ public actor AutomationEngine: AutomationControlling {
         do {
             try saveEntry(for: slot, snapshot: snapshot)
         } catch {
-            fail(slot, "Could not save the session file: \(describe(error))", applying: true)
+            applyingFailed(slot, "Could not save the session file: \(describe(error))")
             return
         }
 
@@ -358,12 +361,12 @@ public actor AutomationEngine: AutomationControlling {
         case .success:
             slot.isActivated = true
             slot.isApplied = true
-            slot.lastError = nil
+            slot.applyError = nil
             Log.engine.notice("Applied \(slot.id, privacy: .public)")
         case .failure where wasCancelled:
             Log.engine.info("Stopped applying \(slot.id, privacy: .public): no longer wanted")
         case .failure(let error):
-            fail(slot, "Could not apply: \(describe(error))", applying: true)
+            applyingFailed(slot, "Could not apply: \(describe(error))")
         }
         publish()
     }
@@ -379,7 +382,7 @@ public actor AutomationEngine: AutomationControlling {
         do {
             try await slot.action.deactivate(context, restoring: undo.snapshot)
         } catch {
-            fail(slot, "Could not undo: \(describe(error))", applying: false)
+            undoingFailed(slot, "Could not undo: \(describe(error))")
             scheduleRetry(slot)
             return false
         }
@@ -387,24 +390,36 @@ public actor AutomationEngine: AutomationControlling {
             try forgetUndo(of: slot, undo)
         } catch {
             // Undone, but the file still lists it. Doing both again later is safe.
-            fail(slot, "Could not update the session file: \(describe(error))", applying: false)
+            undoingFailed(slot, "Could not update the session file: \(describe(error))")
             scheduleRetry(slot)
             return false
         }
         slot.isApplied = false
         slot.failedUndoCount = 0
-        if !slot.isLastErrorFromApplying { slot.lastError = nil }
+        slot.undoError = nil
+        if slot.trigger == .manualRestore { slot.applyError = nil }
         Log.engine.notice("Undid \(slot.id, privacy: .public)")
         publish()
         return true
     }
 
-    private func fail(_ slot: Slot, _ message: String, applying: Bool) {
+    private func applyingFailed(_ slot: Slot, _ message: String) {
         Log.engine.error("\(slot.id, privacy: .public): \(message, privacy: .public)")
-        slot.lastError = message
-        slot.isLastErrorFromApplying = applying
-        // Not again until the next `.active`, so a broken action is not retried in a loop.
-        if applying { slot.isSkippedUntilNextActive = true }
+        slot.applyError = message
+        // So that a broken action is not retried in a loop.
+        skipUntilNextActive(slot)
+        publish()
+    }
+
+    private func skipUntilNextActive(_ slot: Slot) {
+        slot.isSkippedUntilNextActive = true
+        // `update` has to see that it becomes wanted again when the skipping ends.
+        slot.target = false
+    }
+
+    private func undoingFailed(_ slot: Slot, _ message: String) {
+        Log.engine.error("\(slot.id, privacy: .public): \(message, privacy: .public)")
+        slot.undoError = message
         publish()
     }
 
@@ -479,7 +494,7 @@ public actor AutomationEngine: AutomationControlling {
             isAutomationPaused: isAutomationPaused,
             isHeldUntilNextGame: isHeld,
             actions: slots.map {
-                ActionStatus(descriptor: $0.action.descriptor, isEnabled: $0.isEnabled, isApplied: $0.isApplied, lastError: $0.lastError)
+                ActionStatus(descriptor: $0.action.descriptor, isEnabled: $0.isEnabled, isApplied: $0.isApplied, lastError: $0.undoError ?? $0.applyError)
             }
         )
     }
@@ -529,9 +544,11 @@ private final class Slot {
     /// What the menu shows: our change may be in place. Set by a successful `activate` or a
     /// leftover record, cleared by a successful undo.
     var isApplied = false
-    var lastError: String?
-    /// Errors from applying stay until the next successful `activate`, not the undo that follows.
-    var isLastErrorFromApplying = false
+    /// Why it is not applied. Outlives the undo that follows and the game, until the next
+    /// successful `activate` or until the user acts on it.
+    var applyError: String?
+    /// Why it is still applied. Shown first, and cleared only by a successful undo.
+    var undoError: String?
 
     /// The last call that changed anything was a successful `activate`.
     var isActivated = false
@@ -539,7 +556,8 @@ private final class Slot {
     var isApplying = false
     /// For undo requests that have no record: "Restore everything" and an unreadable leftover.
     var needsUndoWithoutSnapshot = false
-    /// Set after applying failed or found the change already in place.
+    /// Set after applying failed or found the change already in place. Also ends when the user
+    /// switches the action on.
     var isSkippedUntilNextActive = false
 
     /// The wanted state at the last update, and why it changed. Passed to the action.
