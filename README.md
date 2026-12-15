@@ -20,7 +20,7 @@ GameHush has been tested only on macOS 27.2.1, with one display.
 
 ## Install
 
-1. Download `GameHush-<version>.zip` from [Releases](https://github.com/MelihErduran/GameHush/releases). If your browser did not unzip it, double-click it.
+1. Download `GameHush-<version>.zip` from [Releases](https://github.com/MelihErduran/GameHush/releases). Pick that zip, not "Source code", which GitHub adds to every release. If your browser did not unzip it, double-click it.
 2. Drag GameHush into your Applications folder.
 3. Open GameHush. It is not notarized by Apple, so the first time, macOS will not open it and says it cannot check the app. Click Done, not Move to Trash.
 4. Choose Apple menu > System Settings, click Privacy & Security, and scroll down to Security. Click Open Anyway for GameHush, enter your login password, and click OK. The button is only there for about an hour after you tried to open the app.
