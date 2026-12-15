@@ -118,8 +118,8 @@ final class FakeAction: Action, Sendable {
     private let events: EventLog?
     private let messages = AsyncStream.makeStream(of: String.self)
 
-    init(_ id: String, pauseBehavior: PauseBehavior = .undoImmediately, events: EventLog? = nil) {
-        self.descriptor = ActionDescriptor(id: ActionID(rawValue: id), title: id, pauseBehavior: pauseBehavior)
+    init(_ id: String, pauseBehavior: PauseBehavior = .undoImmediately, needsGame: Bool = false, events: EventLog? = nil) {
+        self.descriptor = ActionDescriptor(id: ActionID(rawValue: id), title: id, pauseBehavior: pauseBehavior, needsGame: needsGame)
         self.events = events
     }
 

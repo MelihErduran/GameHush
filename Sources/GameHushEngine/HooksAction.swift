@@ -8,7 +8,9 @@ public struct HooksAction: Action {
     public let descriptor = ActionDescriptor(
         id: Self.id,
         title: "Run my scripts",
-        pauseBehavior: .undoAfterGracePeriod
+        pauseBehavior: .undoAfterGracePeriod,
+        // The scripts get the game's name and bundle ID, which must not be a guess.
+        needsGame: true
     )
     private let paths: AppPaths
     private let runner: HookRunner

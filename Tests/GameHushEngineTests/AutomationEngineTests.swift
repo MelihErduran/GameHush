@@ -21,11 +21,13 @@ private struct Harness {
     let slow: FakeAction
     let engine: AutomationEngine
 
-    init(store: MemoryStore = MemoryStore(), configure: (MemorySettings) -> Void = { _ in }) {
+    /// - Parameter slowNeedsGame: Whether the hooks-like action waits for the game to be named, as
+    ///   the real one does.
+    init(store: MemoryStore = MemoryStore(), slowNeedsGame: Bool = false, configure: (MemorySettings) -> Void = { _ in }) {
         detector = FakeDetector(events: events)
         self.store = store
         quick = FakeAction("quick", pauseBehavior: .undoImmediately, events: events)
-        slow = FakeAction("slow", pauseBehavior: .undoAfterGracePeriod, events: events)
+        slow = FakeAction("slow", pauseBehavior: .undoAfterGracePeriod, needsGame: slowNeedsGame, events: events)
         configure(settings)
         engine = AutomationEngine(
             detector: detector,
@@ -1351,6 +1353,236 @@ private struct Harness {
         h.detector.send(.inactive)
         try await h.waitUntilUndone(h.quick, h.slow)
         #expect(h.slow.calls.last == .deactivate(ActionContext(game: gameA, trigger: .gameEnded), original))
+        await h.engine.shutdown()
+    }
+
+    // MARK: - A game that is not named yet
+
+    @Test func theShortcutGoesOffAtOnceWhileTheScriptsWaitForTheGame() async throws {
+        let h = Harness(slowNeedsGame: true)
+        await h.engine.start()
+        h.detector.send(.active(nil))
+        try await h.waitUntilApplied(h.quick)
+        #expect(h.quick.calls == [.capture, .activate(ActionContext(game: nil, trigger: .gameStarted))])
+        try await letOtherTasksRun()
+        #expect(h.slow.calls.isEmpty)
+
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.slow)
+        #expect(h.slow.calls == [.capture, .activate(ActionContext(game: gameA, trigger: .gameStarted))])
+        #expect(h.quick.callNames == ["capture", "activate"], "naming the game changes nothing for the shortcut")
+        await h.engine.shutdown()
+    }
+
+    /// The reported bug: the scripts got the app that was in front a moment before the game.
+    @Test func theScriptsAndTheRecordGetTheGameOnceItIsNamed() async throws {
+        let h = Harness(slowNeedsGame: true)
+        let recordAtActivate = Locked<SessionRecord?>(nil)
+        h.slow.configure { behavior in
+            behavior.onActivate = { [store = h.store] in recordAtActivate.value = store.record }
+        }
+        await h.engine.start()
+        h.detector.send(.active(nil))
+        try await h.waitUntilApplied(h.quick)
+        #expect(h.store.record?.game == nil)
+
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.slow)
+        #expect(recordAtActivate.value?.game == gameA, "on disk before the scripts run")
+        #expect(recordAtActivate.value.map { Set($0.actions.keys) } == [h.quick.id, h.slow.id])
+        #expect(h.slow.calls.last == .activate(ActionContext(game: gameA, trigger: .gameStarted)))
+
+        h.detector.send(.inactive)
+        try await h.waitUntilUndone(h.quick, h.slow)
+        for action in [h.quick, h.slow] {
+            #expect(action.calls.last == .deactivate(ActionContext(game: gameA, trigger: .gameEnded), original))
+        }
+        await h.engine.shutdown()
+    }
+
+    @Test func aGameAlreadyInTheRecordIsNotReplaced() async throws {
+        let h = Harness(slowNeedsGame: true) { $0.setAction(ActionID(rawValue: "slow"), enabled: false) }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.quick)
+        h.detector.send(.active(nil))
+        h.detector.send(.active(gameB))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameB) }
+        await h.engine.setAction(h.slow.id, enabled: true)
+        #expect(h.slow.callNames == ["capture", "activate"])
+        #expect(h.store.record?.game == gameA)
+        await h.engine.shutdown()
+    }
+
+    @Test(arguments: [GameModeState.paused(nil), .inactive])
+    func aPauseOrAnOffBeforeTheGameIsNamedRunsNoScripts(next: GameModeState) async throws {
+        let h = Harness(slowNeedsGame: true)
+        await h.engine.start()
+        h.detector.send(.active(nil))
+        try await h.waitUntilApplied(h.quick)
+        h.detector.send(next)
+        try await h.waitUntilUndone(h.quick)
+        #expect(h.store.contents == .none)
+        if next != .inactive {
+            try await h.waitForSleepers(1)
+            h.clock.advance(by: .seconds(15))
+            h.detector.send(.inactive)
+        }
+        try await letOtherTasksRun()
+        #expect(h.slow.calls.isEmpty)
+        await h.engine.shutdown()
+    }
+
+    /// The first look on a return from a pause may see another app, so the game is unknown for a moment.
+    @Test func aReturnBeforeTheGameIsNamedAgainKeepsTheScriptsApplied() async throws {
+        let h = Harness(slowNeedsGame: true)
+        try await h.startInGame(gameA)
+        h.detector.send(.paused(gameA))
+        try await h.waitUntilUndone(h.quick)
+        try await h.waitForSleepers(1)
+        h.clock.advance(by: .seconds(10))
+        h.detector.send(.active(nil))
+        try await h.waitUntilApplied(h.quick)
+        try await h.waitForSleepers(0)
+
+        h.detector.send(.active(gameA))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameA) }
+        h.clock.advance(by: .seconds(15))
+        try await letOtherTasksRun()
+        #expect(h.slow.calls == [.capture, .activate(ActionContext(game: gameA, trigger: .gameStarted))])
+        #expect(await h.status(of: h.slow).isApplied)
+        await h.engine.shutdown()
+    }
+
+    @Test func scriptsAlreadyRunningGoOnWhenTheGameIsNoLongerKnown() async throws {
+        let h = Harness(slowNeedsGame: true)
+        let gate = Gate()
+        h.slow.configure { $0.activateGate = gate }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await eventually("slow is activating") { h.slow.callNames == ["capture", "activate"] }
+        h.detector.send(.paused(gameA))
+        h.detector.send(.active(nil))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(nil) }
+        try await letOtherTasksRun()
+        gate.open()
+        try await h.waitUntilApplied(h.slow)
+        #expect(h.slow.callNames == ["capture", "activate"])
+        await h.engine.shutdown()
+    }
+
+    @Test func scriptsAreNotStartedOnceTheGameIsNoLongerKnown() async throws {
+        let h = Harness(slowNeedsGame: true)
+        let gate = Gate()
+        h.slow.configure { $0.captureGate = gate }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await eventually("capture is running") { h.slow.callNames == ["capture"] }
+        h.detector.send(.active(nil))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(nil) }
+        gate.open()
+        try await eventually("capture returned") { h.slow.isIdle }
+        await h.settle()
+        #expect(h.slow.callNames == ["capture"])
+        #expect(h.store.record?.actions[h.slow.id] == nil)
+
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.slow)
+        #expect(h.slow.calls.last == .activate(ActionContext(game: gameA, trigger: .gameStarted)))
+        await h.engine.shutdown()
+    }
+
+    /// The reported bug: after "Restore everything now", coming back to the game from a browser
+    /// applied everything again, because the browser was taken for another game.
+    @Test func aHoldOutlastsAReturnToTheGameBeforeItIsNamed() async throws {
+        let h = Harness(slowNeedsGame: true)
+        try await h.startInGame(gameA)
+        await h.engine.restoreEverything()
+        h.detector.send(.paused(gameA))
+        h.detector.send(.active(nil))
+        h.detector.send(.active(gameA))
+        try await letOtherTasksRun()
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameA) }
+        #expect(await h.status().isHeldUntilNextGame)
+        #expect(h.quick.count("activate") == 1)
+        #expect(h.slow.count("activate") == 1)
+
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        await h.engine.shutdown()
+    }
+
+    @Test func aHoldThatBeganBeforeTheGameWasNamedHoldsTheGameNamedNext() async throws {
+        let h = Harness(slowNeedsGame: true)
+        await h.engine.start()
+        h.detector.send(.active(nil))
+        try await h.waitUntilApplied(h.quick)
+        await h.engine.restoreEverything()
+        #expect(await h.status().isHeldUntilNextGame)
+
+        h.detector.send(.active(gameA))
+        h.detector.send(.paused(gameA))
+        h.detector.send(.active(nil))
+        h.detector.send(.active(gameA))
+        try await letOtherTasksRun()
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameA) }
+        #expect(await h.status().isHeldUntilNextGame)
+        #expect(h.quick.count("activate") == 1)
+        #expect(h.slow.callNames == ["deactivate"])
+
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        #expect(await h.status().isHeldUntilNextGame == false)
+        await h.engine.shutdown()
+    }
+
+    @Test func aFailedApplyIsNotTriedAgainWhenTheGameIsNamed() async throws {
+        let h = Harness(slowNeedsGame: true)
+        h.quick.configure { $0.activateErrors = [FakeError()] }
+        await h.engine.start()
+        h.detector.send(.active(nil))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.slow)
+        try await letOtherTasksRun()
+        #expect(h.quick.callNames == ["capture", "activate", "deactivate"])
+        #expect(await h.status(of: h.quick).lastError != nil)
+        await h.engine.shutdown()
+    }
+
+    /// An unknown game between two known ones: only a different game is a new start.
+    @Test func aFailedApplyIsTriedAgainForAnotherGameButNotForTheSameOne() async throws {
+        let h = Harness(slowNeedsGame: true)
+        h.quick.configure { $0.activateErrors = [FakeError()] }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        h.detector.send(.active(nil))
+        h.detector.send(.active(gameA))
+        try await letOtherTasksRun()
+        await h.settle()
+        #expect(h.quick.count("activate") == 1)
+
+        h.detector.send(.active(nil))
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick)
+        #expect(h.quick.calls.last == .activate(ActionContext(game: gameB, trigger: .gameStarted)))
+        await h.engine.shutdown()
+    }
+
+    @Test func aFailedApplyIsTriedAgainOnceAfterAPause() async throws {
+        let h = Harness(slowNeedsGame: true)
+        h.quick.configure { $0.activateErrors = [FakeError(), FakeError()] }
+        await h.engine.start()
+        h.detector.send(.active(gameA))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate"])
+        h.detector.send(.paused(gameA))
+        h.detector.send(.active(nil))
+        try await h.waitForCalls(h.quick, ["capture", "activate", "deactivate", "capture", "activate", "deactivate"])
+        h.detector.send(.active(gameA))
+        try await letOtherTasksRun()
+        await h.settle()
+        #expect(h.quick.count("activate") == 2)
         await h.engine.shutdown()
     }
 

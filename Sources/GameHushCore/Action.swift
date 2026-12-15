@@ -22,11 +22,16 @@ public struct ActionDescriptor: Identifiable, Hashable, Sendable {
     /// Menu label, for example "Disable Spotlight shortcut".
     public let title: String
     public let pauseBehavior: PauseBehavior
+    /// Whether `activate` needs to know the game, as the scripts do. The engine then does not start
+    /// applying the action until the detector has named the game, about a second after Game Mode
+    /// turns on.
+    public let needsGame: Bool
 
-    public init(id: ActionID, title: String, pauseBehavior: PauseBehavior) {
+    public init(id: ActionID, title: String, pauseBehavior: PauseBehavior, needsGame: Bool = false) {
         self.id = id
         self.title = title
         self.pauseBehavior = pauseBehavior
+        self.needsGame = needsGame
     }
 }
 
@@ -89,8 +94,8 @@ public protocol Action: Sendable {
 
     /// Short, user-readable messages, each saying that the applied change can no longer be kept
     /// safely. The engine then undoes the action, shows the message, and does not apply the action
-    /// again until the next `.active` or until the user switches it on. A message that arrives
-    /// while the action is neither applied nor being applied is ignored.
+    /// again until Game Mode next turns on, another game becomes active, or the user switches it on.
+    /// A message that arrives while the action is neither applied nor being applied is ignored.
     /// The engine calls this once, before anything else.
     func interruptions() -> AsyncStream<String>
 }
