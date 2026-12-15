@@ -27,7 +27,7 @@ actor FakeAutomationEngine: AutomationControlling {
             case .paused:
                 status.isAutomationPaused = true
             case .error:
-                status.actions[1].lastError = "Script 10-chat.sh failed (exit 1)"
+                status.actions[0].lastError = "Could not apply: macOS did not turn the Spotlight shortcut off."
             }
             return FakeAutomationEngine.markingApplied(status)
         }
