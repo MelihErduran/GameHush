@@ -87,10 +87,13 @@ final class LiveObservation {
         }
 
         let center = NSWorkspace.shared.notificationCenter
+        // A Space change ends a full-screen transition, after which an unconfirmed "on" may be
+        // confirmed by the window check.
         let names = [
             NSWorkspace.didWakeNotification,
             NSWorkspace.didActivateApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
         ]
         workspaceObservers = names.map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -128,6 +131,7 @@ final class LiveObservation {
             policy,
             posted: posted,
             frontmost: Self.frontmostApp,
+            coversScreen: Self.coversScreen,
             isRunning: Self.isRunning
         )
         if let state {
@@ -175,6 +179,34 @@ final class LiveObservation {
         // may have no localized name.
         let name = app.localizedName ?? app.executableURL?.lastPathComponent ?? "pid \(pid)"
         return GameIdentity(bundleIdentifier: app.bundleIdentifier, name: name, processIdentifier: pid)
+    }
+
+    /// Whether one of the process's on-screen windows contains a whole display, menu bar area
+    /// included. Reads only owner, alpha and bounds, which need no permission; window names would.
+    ///
+    /// Anything less is ambiguous. On a built-in display with a notch, native full screen puts the
+    /// window below the menu bar, at exactly the frame of a maximized window (measured: 1800x1130 at
+    /// y=39 for both on a 1800x1169 screen), and a borderless window below the notch differs by a
+    /// point. Those count as not covering, so their "on" waits for gamepolicyd to post it.
+    static func coversScreen(_ pid: Int32) -> Bool {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else { return false }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else { return false }
+        let screens = displays.prefix(Int(displayCount)).map(CGDisplayBounds)
+
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return windows.contains { window in
+            guard window[kCGWindowOwnerPID as String] as? Int32 == pid,
+                (window[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+                let dictionary = window[kCGWindowBounds as String] as? NSDictionary,
+                let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary)
+            else { return false }
+            return screens.contains { bounds.contains($0) }
+        }
     }
 
     /// False for a zombie too: `kill(pid, 0)` would still succeed for one that is not reaped yet.

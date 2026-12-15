@@ -17,21 +17,30 @@ enum PolicyState: Hashable, Sendable {
 /// The decisions behind `NotifyGameModeDetector`, kept free of system calls so tests can drive them.
 ///
 /// gamepolicyd says whether Game Mode is on but not for which process, and it has been seen to miss
-/// an "off". So the game is identified here and its process is checked on every update:
+/// an "off", which leaves a stale state behind. So the game is identified here and its process is
+/// checked on every update:
 ///
-/// - The game is the frontmost app at the moment gamepolicyd reports "on" afresh: in a notification,
-///   or in a reading that was something else before. Game Mode turns on only for the app in front
-///   and full screen. A pause never identifies anything: the app in front then is not the game.
+/// - When gamepolicyd posts "on", the frontmost app is the game: Game Mode turns on only for the
+///   app in front.
+/// - A reading of "on" that was not just posted (at start, on wake, after an app switch) may be
+///   stale. It counts only once the frontmost app has a window covering a whole screen, and until
+///   then the state is `.inactive`.
+/// - A pause never identifies anything: the app in front then is not the game.
 /// - Once the identified game's process is gone, the state is `.inactive` whatever gamepolicyd says,
-///   until gamepolicyd reports "off", or "on" afresh for the next game.
+///   until gamepolicyd reports "off" or posts "on" for the next game.
 struct GameModeResolver {
+    private enum Session: Equatable {
+        /// No game is known to be running, so "on" is not trusted yet.
+        case unconfirmed
+        /// gamepolicyd posted "on", or an app covering a screen was in front. Nil if it had no usable name.
+        case confirmed(GameIdentity?)
+        /// The confirmed game exited. Whatever gamepolicyd still reports is stale.
+        case ended
+    }
+
     private let ownProcessIdentifier: Int32
     private let ownBundleIdentifier: String
-
-    private var policy = PolicyState.off
-    private var game: GameIdentity?
-    /// The identified game has exited and gamepolicyd has not caught up yet.
-    private var gameExited = false
+    private var session = Session.unconfirmed
     /// The last state returned, nil before the first update.
     private(set) var current: GameModeState?
 
@@ -48,59 +57,59 @@ struct GameModeResolver {
     /// Takes a new reading and returns the state if it differs from the last one returned.
     ///
     /// - Parameters:
-    ///   - newPolicy: The state gamepolicyd reports now.
+    ///   - policy: The state gamepolicyd reports now.
     ///   - posted: True when this reading follows a notification, so gamepolicyd has just
     ///     reported this state, possibly again.
     ///   - frontmost: The app in front now. Only asked when the game is being identified.
+    ///   - coversScreen: Whether a process has a window covering a whole screen. Only asked to
+    ///     confirm an "on" that was not just posted.
     ///   - isRunning: Whether a process still exists.
     mutating func update(
-        _ newPolicy: PolicyState,
+        _ policy: PolicyState,
         posted: Bool,
         frontmost: () -> GameIdentity?,
+        coversScreen: (Int32) -> Bool,
         isRunning: (Int32) -> Bool
     ) -> GameModeState? {
-        switch newPolicy {
+        switch policy {
         case .off:
-            game = nil
-            gameExited = false
-        case .on where posted || policy != .on:
-            identifyGame(frontmost: frontmost())
-        case .on, .paused:
+            session = .unconfirmed
+        case .on where posted:
+            if let candidate = frontmost(), couldBeTheGame(candidate) {
+                session = .confirmed(candidate)
+            } else if case .confirmed = session {
+                // Nothing in front can name it, so keep the game already known.
+            } else {
+                session = .confirmed(nil)
+            }
+        case .on:
+            // A stale "on" after an exit the process check saw is never confirmed this way.
+            if session == .unconfirmed, let candidate = frontmost(), couldBeTheGame(candidate),
+                coversScreen(candidate.processIdentifier)
+            {
+                session = .confirmed(candidate)
+            }
+        case .paused:
             break
         }
-        policy = newPolicy
 
-        if let game, !gameExited, !isRunning(game.processIdentifier) {
-            gameExited = true
+        if case .confirmed(let game?) = session, !isRunning(game.processIdentifier) {
+            session = .ended
             Log.detector.notice(
-                "\(game.name, privacy: .public) (pid \(game.processIdentifier, privacy: .public)) exited while gamepolicyd still reports \(String(describing: newPolicy), privacy: .public)"
+                "\(game.name, privacy: .public) (pid \(game.processIdentifier, privacy: .public)) exited while gamepolicyd still reports \(String(describing: policy), privacy: .public)"
             )
         }
 
         let state: GameModeState =
-            switch policy {
-            case .off: .inactive
-            case _ where gameExited: .inactive
-            case .on: .active(game)
-            case .paused: .paused(game)
+            switch (policy, session) {
+            case (.off, _), (_, .ended), (.on, .unconfirmed): .inactive
+            case (.paused, .unconfirmed): .paused(nil)
+            case (.on, .confirmed(let game)): .active(game)
+            case (.paused, .confirmed(let game)): .paused(game)
             }
         guard state != current else { return nil }
         current = state
         return state
-    }
-
-    /// Called when gamepolicyd reports "on" afresh, so the game is in front and full screen.
-    private mutating func identifyGame(frontmost: GameIdentity?) {
-        if let candidate = frontmost, couldBeTheGame(candidate) {
-            game = candidate
-            gameExited = false
-        } else if gameExited {
-            // gamepolicyd turned Game Mode on again after the old game exited, so a new game is
-            // running, even though nothing in front can name it.
-            game = nil
-            gameExited = false
-        }
-        // Otherwise keep the game already known, or none: nothing in front can name it.
     }
 
     private func couldBeTheGame(_ app: GameIdentity) -> Bool {

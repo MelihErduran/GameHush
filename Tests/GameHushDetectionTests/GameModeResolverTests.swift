@@ -17,6 +17,9 @@ private struct FakeMac {
     var notifyState: UInt64? = 0
     var frontmost: GameIdentity? = finder
     var running: Set<Int32> = [ownPID, finder.processIdentifier]
+    /// Processes with a window covering a whole screen.
+    var covering: Set<Int32> = []
+    private(set) var windowChecks = 0
 
     /// gamepolicyd posts a state, possibly the same one again.
     mutating func post(_ state: UInt64) -> GameModeState? {
@@ -46,10 +49,17 @@ private struct FakeMac {
     private mutating func read(posted: Bool) -> GameModeState? {
         let front = frontmost
         let alive = running
+        let covers = covering
+        var checks = 0
+        defer { windowChecks += checks }
         return resolver.update(
             PolicyState(notifyState: notifyState),
             posted: posted,
             frontmost: { front },
+            coversScreen: {
+                checks += 1
+                return covers.contains($0)
+            },
             isRunning: { alive.contains($0) }
         )
     }
@@ -90,12 +100,63 @@ struct GameModeResolverTests {
         #expect(mac.post(0) == nil)
     }
 
-    @Test func startingDuringAGameNamesTheAppInFront() {
+    // MARK: An "on" that was not just posted
+
+    @Test func aStaleOnAtStartWithAnOrdinaryAppInFrontStaysInactive() {
+        var mac = FakeMac()
+        mac.notifyState = 1
+        #expect(mac.recheck() == .inactive, "Finder never exits, so it must not be taken for the game")
+        mac.launch(otherGame)
+        #expect(mac.recheck() == nil, "an app switch to a windowed app confirms nothing")
+        mac.frontmost = gameHush
+        mac.covering = [ownPID]
+        #expect(mac.recheck() == nil, "GameHush itself never counts")
+        #expect(mac.resolver.needsPolling == false)
+    }
+
+    @Test func anOnAtStartWithAWindowCoveringTheScreenIsActive() {
         var mac = FakeMac()
         mac.launch(game)
+        mac.covering = [game.processIdentifier]
         mac.notifyState = 1
         #expect(mac.recheck() == .active(game))
         #expect(mac.recheck() == nil)
+        mac.frontmost = finder
+        #expect(mac.post(2) == .paused(game))
+    }
+
+    /// At start the game may still be moving to its full-screen Space.
+    @Test func anOnAtStartIsConfirmedByALaterRecheck() {
+        var mac = FakeMac()
+        mac.launch(game)
+        mac.notifyState = 1
+        #expect(mac.recheck() == .inactive)
+        mac.covering = [game.processIdentifier]
+        #expect(mac.recheck() == .active(game))
+    }
+
+    @Test func aPostedOnNeedsNoWindowCheck() {
+        var mac = FakeMac()
+        _ = mac.recheck()
+        mac.launch(game)
+        #expect(mac.post(1) == .active(game))
+        #expect(mac.windowChecks == 0)
+    }
+
+    @Test func aStaleOnAtStartGivesWayToTheNextGame() {
+        var mac = FakeMac()
+        mac.notifyState = 1
+        #expect(mac.recheck() == .inactive)
+        mac.launch(game)
+        #expect(mac.post(2) == .paused(nil))
+        #expect(mac.post(1) == .active(game))
+    }
+
+    @Test func aConfirmedSessionDoesNotCheckWindowsAgain() {
+        var mac = playing()
+        mac.frontmost = finder
+        #expect(mac.recheck() == nil)
+        #expect(mac.windowChecks == 0)
     }
 
     @Test func startingDuringAPauseDoesNotGuessTheGame() {
@@ -154,7 +215,8 @@ struct GameModeResolverTests {
         #expect(mac.recheck() == nil, "the stale state does not come back on its own")
         mac.frontmost = otherGame
         mac.running.insert(otherGame.processIdentifier)
-        #expect(mac.recheck() == nil, "an app switch alone is not a new game")
+        mac.covering = [otherGame.processIdentifier]
+        #expect(mac.recheck() == nil, "an app switch alone is not a new game, even one covering the screen")
         #expect(mac.resolver.needsPolling == false)
     }
 
