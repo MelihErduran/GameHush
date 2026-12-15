@@ -1160,14 +1160,79 @@ private struct Harness {
 
         h.detector.send(.paused(gameA))
         h.detector.send(.active(gameA))
-        h.detector.send(.active(gameB))
-        try await eventually("game mode seen") { await h.status().gameMode == .active(gameB) }
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameA) }
         await h.engine.setAutomationPaused(false)
         try await letOtherTasksRun()
         #expect(h.quick.count("activate") == 1)
 
         h.detector.send(.inactive)
         try await eventually("hold released") { await !h.status().isHeldUntilNextGame }
+        h.detector.send(.active(gameA))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        await h.engine.shutdown()
+    }
+
+    /// The held game may stay open in the background, so `.inactive` never comes.
+    @Test func aDifferentGameEndsTheHoldOnceItIsActive() async throws {
+        let h = Harness()
+        try await h.startInGame(gameA)
+        await h.engine.restoreEverything()
+
+        h.detector.send(.paused(gameA))
+        h.detector.send(.paused(gameB))
+        try await eventually("game mode seen") { await h.status().gameMode == .paused(gameB) }
+        #expect(await h.status().isHeldUntilNextGame, "it only counts once it is active")
+
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        #expect(await h.status().isHeldUntilNextGame == false)
+        #expect(h.quick.calls.last == .activate(ActionContext(game: gameB, trigger: .gameStarted)))
+        #expect(h.store.record?.game == gameB)
+
+        // Going back is a change of game like any other.
+        h.detector.send(.active(gameA))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameA) }
+        #expect(await h.status(of: h.quick).isApplied)
+        await h.engine.shutdown()
+    }
+
+    @Test(arguments: [
+        (held: gameA, next: nil),
+        (held: nil, next: gameB),
+        // The same process under another name.
+        (held: gameA, next: GameIdentity(bundleIdentifier: nil, name: "Renamed", processIdentifier: gameA.processIdentifier)),
+    ] as [(held: GameIdentity?, next: GameIdentity?)])
+    func theHoldStaysUnlessTheGameIsKnownToBeDifferent(held: GameIdentity?, next: GameIdentity?) async throws {
+        let h = Harness()
+        await h.engine.start()
+        h.detector.send(.active(held))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        await h.engine.restoreEverything()
+
+        h.detector.send(.active(next))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(next) }
+        try await letOtherTasksRun()
+        #expect(await h.status().isHeldUntilNextGame)
+        #expect(h.quick.count("activate") == 1)
+
+        h.detector.send(.inactive)
+        try await eventually("hold released") { await !h.status().isHeldUntilNextGame }
+        await h.engine.shutdown()
+    }
+
+    @Test func restoringAgainHoldsForTheGameThatIsRunningThen() async throws {
+        let h = Harness()
+        try await h.startInGame(gameA)
+        await h.engine.restoreEverything()
+        h.detector.send(.active(gameB))
+        try await h.waitUntilApplied(h.quick, h.slow)
+        await h.engine.restoreEverything()
+        #expect(await h.status().isHeldUntilNextGame)
+        h.detector.send(.paused(gameB))
+        h.detector.send(.active(gameB))
+        try await eventually("game mode seen") { await h.status().gameMode == .active(gameB) }
+        try await letOtherTasksRun()
+        #expect(h.quick.count("activate") == 2)
         h.detector.send(.active(gameA))
         try await h.waitUntilApplied(h.quick, h.slow)
         await h.engine.shutdown()

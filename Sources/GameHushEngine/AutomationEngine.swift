@@ -32,6 +32,8 @@ public actor AutomationEngine: AutomationControlling {
     private var gameMode: GameModeState = .inactive
     private var isAutomationPaused: Bool
     private var isHeld = false
+    /// The game that was running when the hold began, if it was known.
+    private var heldGame: GameIdentity?
     private var isGracePeriodOver = false
     private var graceTimer: Task<Void, Never>?
     private var isStarted = false
@@ -141,8 +143,11 @@ public actor AutomationEngine: AutomationControlling {
 
     public func restoreEverything() async {
         guard !isStopped else { return }
-        if gameMode != .inactive { isHeld = true }
-        Log.engine.notice("Restoring everything (held until the game ends: \(self.isHeld, privacy: .public))")
+        if gameMode != .inactive {
+            isHeld = true
+            heldGame = gameMode.game
+        }
+        Log.engine.notice("Restoring everything (held until the next game: \(self.isHeld, privacy: .public))")
         for slot in slots {
             if undoNeeded(slot) == nil { slot.needsUndoWithoutSnapshot = true }
             update(slot, because: .manualRestore, urgent: true)
@@ -206,8 +211,10 @@ public actor AutomationEngine: AutomationControlling {
         gameMode = state
         let trigger: ActionTrigger
         switch state {
-        case .active:
+        case .active(let game):
             stopGraceTimer()
+            // The held game may stay open behind this one, so there may be no `.inactive` between.
+            if let game, let heldGame, game.processIdentifier != heldGame.processIdentifier { endHold() }
             for slot in slots { slot.isSkippedUntilNextActive = false }
             trigger = .gameStarted
         case .paused:
@@ -215,12 +222,17 @@ public actor AutomationEngine: AutomationControlling {
             trigger = .gamePaused
         case .inactive:
             stopGraceTimer()
-            isHeld = false
+            endHold()
             trigger = .gameEnded
         }
         Log.engine.info("Game Mode is now \(state.logName, privacy: .public)")
         updateAll(because: trigger)
         publish()
+    }
+
+    private func endHold() {
+        isHeld = false
+        heldGame = nil
     }
 
     private func detectorFinished() {
