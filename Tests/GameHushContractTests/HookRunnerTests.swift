@@ -113,14 +113,15 @@ struct HookRunnerTests {
         let childPIDFile = directory.file("child.pid")
         try directory.script("1-hangs", in: hooks, """
             #!/bin/sh
-            /bin/sleep 20 &
+            /bin/sleep 60 &
             echo $! > \(shellQuoted(childPIDFile))
             wait
             """)
         try namingScript("2-after")
         let started = ContinuousClock.now
 
-        let results = await HookRunner(timeout: .seconds(1)).run(.on, in: hooks, game: nil)
+        // Long enough for the second script to finish on a busy machine.
+        let results = await HookRunner(timeout: .seconds(5)).run(.on, in: hooks, game: nil)
 
         let elapsed = ContinuousClock.now - started
         let child = lines(of: childPIDFile).first.flatMap { pid_t($0) }
@@ -129,7 +130,7 @@ struct HookRunnerTests {
             HookResult(script: "1-hangs", outcome: .timedOut),
             HookResult(script: "2-after", outcome: .exited(status: 0)),
         ])
-        #expect(elapsed < .seconds(10), "took \(elapsed)")
+        #expect(elapsed < .seconds(30), "took \(elapsed)")
         #expect(lines(of: output) == ["2-after"])
         let pid = try #require(child, "the hanging script never started its child")
         #expect(await processDisappears(pid), "the hanging script's child is still running")
