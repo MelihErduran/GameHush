@@ -47,9 +47,27 @@ final class ObservationHub {
 
     func refreshAll() {
         for observation in observations.values {
-            observation.recheck(posted: false)
+            observation.recheck(.other)
         }
     }
+}
+
+/// What an observation asks macOS. Tests give their own answers.
+struct SystemProbe: Sendable {
+    /// Takes the token from notifyd and returns nil if the state cannot be read.
+    var notifyState: @MainActor @Sendable (Int32?) -> UInt64?
+    var frontmost: @MainActor @Sendable () -> GameIdentity?
+    var coversScreen: @MainActor @Sendable (Int32) -> Bool
+    var isRunning: @MainActor @Sendable (Int32) -> Bool
+    var sleep: @Sendable (Duration) async throws -> Void
+
+    static let live = SystemProbe(
+        notifyState: LiveObservation.notifyState,
+        frontmost: LiveObservation.frontmostApp,
+        coversScreen: LiveObservation.coversScreen,
+        isRunning: LiveObservation.isRunning,
+        sleep: { try await Task.sleep(for: $0) }
+    )
 }
 
 /// One consumer's registration with notifyd and NSWorkspace. Everything runs on the main queue,
@@ -59,8 +77,11 @@ final class LiveObservation {
     static let notificationName = "com.apple.system.game_mode_status_changed"
     /// Only a fallback: notifications and app terminations cover the usual cases.
     static let pollInterval = Duration.seconds(10)
+    /// Well past the 50 ms or so by which gamepolicyd and NSWorkspace can disagree.
+    static let secondLookDelay = Duration.seconds(1)
 
     private let continuation: AsyncStream<GameModeState>.Continuation
+    private let probe: SystemProbe
     private var resolver = GameModeResolver(
         ownProcessIdentifier: getpid(),
         ownBundleIdentifier: AppInfo.bundleIdentifier
@@ -68,16 +89,18 @@ final class LiveObservation {
     private var token: Int32?
     private var workspaceObservers: [any NSObjectProtocol] = []
     private var pollTask: Task<Void, Never>?
+    private var secondLookTask: Task<Void, Never>?
     private(set) var isStopped = false
 
-    nonisolated init(continuation: AsyncStream<GameModeState>.Continuation) {
+    nonisolated init(continuation: AsyncStream<GameModeState>.Continuation, probe: SystemProbe = .live) {
         self.continuation = continuation
+        self.probe = probe
     }
 
     func start() {
         var newToken: Int32 = 0
         let status = notify_register_dispatch(Self.notificationName, &newToken, .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.recheck(posted: true) }
+            MainActor.assumeIsolated { self?.recheck(.posted) }
         }
         if status == NOTIFY_STATUS_OK {
             token = newToken
@@ -89,19 +112,19 @@ final class LiveObservation {
         let center = NSWorkspace.shared.notificationCenter
         // A Space change ends a full-screen transition, after which an unconfirmed "on" may be
         // confirmed by the window check.
-        let names = [
-            NSWorkspace.didWakeNotification,
-            NSWorkspace.didActivateApplicationNotification,
-            NSWorkspace.didTerminateApplicationNotification,
-            NSWorkspace.activeSpaceDidChangeNotification,
+        let triggers: [(Notification.Name, ReadTrigger)] = [
+            (NSWorkspace.didWakeNotification, .other),
+            (NSWorkspace.didActivateApplicationNotification, .appSwitch),
+            (NSWorkspace.didTerminateApplicationNotification, .other),
+            (NSWorkspace.activeSpaceDidChangeNotification, .other),
         ]
-        workspaceObservers = names.map { name in
+        workspaceObservers = triggers.map { name, trigger in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.recheck(posted: false) }
+                MainActor.assumeIsolated { self?.recheck(trigger) }
             }
         }
         Log.detector.debug("Started observing Game Mode")
-        recheck(posted: false)
+        recheck(.other)
     }
 
     func stop() {
@@ -116,32 +139,37 @@ final class LiveObservation {
         workspaceObservers = []
         pollTask?.cancel()
         pollTask = nil
+        secondLookTask?.cancel()
+        secondLookTask = nil
         Log.detector.debug("Stopped observing Game Mode")
     }
 
-    func recheck(posted: Bool) {
+    func recheck(_ trigger: ReadTrigger) {
         // A callback queued before `stop()` may still arrive.
         guard !isStopped else { return }
-        let raw = readState()
-        if posted {
+        let raw = probe.notifyState(token)
+        if trigger == .posted {
             Log.detector.debug("gamepolicyd posted \(raw.map(String.init) ?? "a state that could not be read", privacy: .public)")
         }
         let policy = PolicyState(notifyState: raw)
         let state = resolver.update(
             policy,
-            posted: posted,
-            frontmost: Self.frontmostApp,
-            coversScreen: Self.coversScreen,
-            isRunning: Self.isRunning
+            trigger: trigger,
+            frontmost: probe.frontmost,
+            coversScreen: probe.coversScreen,
+            isRunning: probe.isRunning
         )
         if let state {
-            Log.detector.notice("Game Mode is now \(state.logDescription, privacy: .public)")
+            Log.detector.notice(
+                "Game Mode is now \(state.logDescription, privacy: .public), gamepolicyd reports \(String(describing: policy), privacy: .public)"
+            )
             continuation.yield(state)
         }
         updatePolling()
+        updateSecondLook(after: trigger)
     }
 
-    private func readState() -> UInt64? {
+    static func notifyState(_ token: Int32?) -> UInt64? {
         guard let token else { return nil }
         var state: UInt64 = 0
         let status = notify_get_state(token, &state)
@@ -158,21 +186,36 @@ final class LiveObservation {
             pollTask?.cancel()
             pollTask = nil
         } else if pollTask == nil {
-            pollTask = Task { [weak self] in
+            pollTask = Task { [weak self, sleep = probe.sleep] in
                 while true {
                     do {
-                        try await Task.sleep(for: Self.pollInterval)
+                        try await sleep(Self.pollInterval)
                     } catch {
                         return
                     }
                     guard let self else { return }
-                    recheck(posted: false)
+                    recheck(.other)
                 }
             }
         }
     }
 
-    private static func frontmostApp() -> GameIdentity? {
+    private func updateSecondLook(after trigger: ReadTrigger) {
+        if !resolver.awaitsSecondLook {
+            secondLookTask?.cancel()
+            secondLookTask = nil
+        } else if secondLookTask == nil || trigger.restartsSecondLook {
+            secondLookTask?.cancel()
+            secondLookTask = Task { [weak self, sleep = probe.sleep] in
+                try? await sleep(Self.secondLookDelay)
+                // It may have been called off just after the wait ended.
+                guard !Task.isCancelled else { return }
+                self?.recheck(.secondLook)
+            }
+        }
+    }
+
+    static func frontmostApp() -> GameIdentity? {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         let pid = app.processIdentifier
         // A game that is not an app bundle, such as a bare `java`, has no bundle identifier and
@@ -211,7 +254,7 @@ final class LiveObservation {
 
     /// False for a zombie too: `kill(pid, 0)` would still succeed for one that is not reaped yet.
     /// A failed lookup also counts as gone, since an unknown state must lead to `.inactive`.
-    private static func isRunning(_ pid: Int32) -> Bool {
+    static func isRunning(_ pid: Int32) -> Bool {
         guard pid > 0 else { return false }
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride

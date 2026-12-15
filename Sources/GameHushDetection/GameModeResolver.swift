@@ -14,6 +14,26 @@ enum PolicyState: Hashable, Sendable {
     }
 }
 
+/// What made the detector read the state.
+enum ReadTrigger: Sendable {
+    /// gamepolicyd has just posted a state, possibly the same one again.
+    case posted
+    /// Another app came to the front.
+    case appSwitch
+    /// The second look at a posted "on" came due.
+    case secondLook
+    /// Anything else, such as the start, a wake, an app quitting, the timer or `refresh()`.
+    case other
+
+    /// Whether the second look is due a full second after this reading, even if it was due sooner.
+    ///
+    /// gamepolicyd posts its pause a moment after the player leaves the game. If an app switch did
+    /// not restart the wait, a second look in that moment would take the app the player went to.
+    var restartsSecondLook: Bool {
+        self == .posted || self == .appSwitch
+    }
+}
+
 /// The decisions behind `NotifyGameModeDetector`, kept free of system calls so tests can drive them.
 ///
 /// gamepolicyd says whether Game Mode is on but not for which process, and it has been seen to miss
@@ -22,9 +42,11 @@ enum PolicyState: Hashable, Sendable {
 ///
 /// - When gamepolicyd posts "on", the frontmost app is the game: Game Mode turns on only for the
 ///   app in front.
+/// - At that very moment another app, or none that could be a game, may be in front. So a second
+///   look about a second later takes the app in front then, and without one the state is `.inactive`.
 /// - A reading of "on" that was not just posted (at start, on wake, after an app switch) may be
-///   stale. It counts only once the frontmost app has a window covering a whole screen, and until
-///   then the state is `.inactive`.
+///   stale. It counts only while the frontmost app has a window covering a whole screen, which is
+///   checked at every reading. Otherwise the state is `.inactive`.
 /// - A pause never identifies anything: the app in front then is not the game.
 /// - Once the identified game's process is gone, the state is `.inactive` whatever gamepolicyd says,
 ///   until gamepolicyd reports "off" or posts "on" for the next game.
@@ -32,11 +54,34 @@ struct GameModeResolver {
     private enum Session: Equatable {
         /// No game is known to be running, so "on" is not trusted yet.
         case unconfirmed
-        /// gamepolicyd posted "on", or an app covering a screen was in front. Nil if it had no usable name.
-        case confirmed(GameIdentity?)
-        /// The confirmed game exited. Whatever gamepolicyd still reports is stale.
+        /// "On" was only read, with this app in front and covering a screen.
+        case provisional(GameIdentity)
+        /// gamepolicyd posted "on". The game is nil if no app in front could be it, which lasts only
+        /// until the second look.
+        case confirmed(GameIdentity?, lookedAgain: Bool)
+        /// The game exited. Whatever gamepolicyd still reports is stale.
         case ended
+
+        var game: GameIdentity? {
+            switch self {
+            case .unconfirmed, .ended: nil
+            case .provisional(let game): game
+            case .confirmed(let game, _): game
+            }
+        }
     }
+
+    /// Parts of macOS that can be in front but are never the game.
+    private static let systemBundleIdentifiers: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.Spotlight",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.systemuiserver",
+        "com.apple.ScreenSaver.Engine",
+    ]
 
     private let ownProcessIdentifier: Int32
     private let ownBundleIdentifier: String
@@ -54,46 +99,64 @@ struct GameModeResolver {
         current != nil && current != .inactive
     }
 
+    /// True while a posted "on" still needs its second look. Not during a pause, when the app in
+    /// front is not the game.
+    var awaitsSecondLook: Bool {
+        guard case .active = current, case .confirmed(_, lookedAgain: false) = session else { return false }
+        return true
+    }
+
     /// Takes a new reading and returns the state if it differs from the last one returned.
     ///
     /// - Parameters:
     ///   - policy: The state gamepolicyd reports now.
-    ///   - posted: True when this reading follows a notification, so gamepolicyd has just
-    ///     reported this state, possibly again.
+    ///   - trigger: What made the detector read it.
     ///   - frontmost: The app in front now. Only asked when the game is being identified.
     ///   - coversScreen: Whether a process has a window covering a whole screen. Only asked to
     ///     confirm an "on" that was not just posted.
     ///   - isRunning: Whether a process still exists.
     mutating func update(
         _ policy: PolicyState,
-        posted: Bool,
+        trigger: ReadTrigger,
         frontmost: () -> GameIdentity?,
         coversScreen: (Int32) -> Bool,
         isRunning: (Int32) -> Bool
     ) -> GameModeState? {
+        func candidate() -> GameIdentity? {
+            frontmost().flatMap { couldBeTheGame($0) ? $0 : nil }
+        }
+        func gameExited() -> Bool {
+            session.game.map { !isRunning($0.processIdentifier) } ?? false
+        }
+
         switch policy {
         case .off:
             session = .unconfirmed
-        case .on where posted:
-            if let candidate = frontmost(), couldBeTheGame(candidate) {
-                session = .confirmed(candidate)
-            } else if case .confirmed = session {
-                // Nothing in front can name it, so keep the game already known.
-            } else {
-                session = .confirmed(nil)
-            }
+        case .on where trigger == .posted:
+            // If nothing in front can name it, keep the game already known until the second look.
+            session = .confirmed(candidate() ?? session.game, lookedAgain: false)
+        case .on where gameExited():
+            // Ended below. The app that was behind the game is not the next game.
+            break
         case .on:
-            // A stale "on" after an exit the process check saw is never confirmed this way.
-            if session == .unconfirmed, let candidate = frontmost(), couldBeTheGame(candidate),
-                coversScreen(candidate.processIdentifier)
-            {
-                session = .confirmed(candidate)
+            switch session {
+            case .unconfirmed, .provisional:
+                if let candidate = candidate(), coversScreen(candidate.processIdentifier) {
+                    session = .provisional(candidate)
+                } else {
+                    session = .unconfirmed
+                }
+            case .confirmed where trigger == .secondLook:
+                session = candidate().map { .confirmed($0, lookedAgain: true) } ?? .unconfirmed
+            case .confirmed, .ended:
+                // A stale "on" after an exit the process check saw is never confirmed by a window.
+                break
             }
         case .paused:
             break
         }
 
-        if case .confirmed(let game?) = session, !isRunning(game.processIdentifier) {
+        if let game = session.game, gameExited() {
             session = .ended
             Log.detector.notice(
                 "\(game.name, privacy: .public) (pid \(game.processIdentifier, privacy: .public)) exited while gamepolicyd still reports \(String(describing: policy), privacy: .public)"
@@ -103,9 +166,8 @@ struct GameModeResolver {
         let state: GameModeState =
             switch (policy, session) {
             case (.off, _), (_, .ended), (.on, .unconfirmed): .inactive
-            case (.paused, .unconfirmed): .paused(nil)
-            case (.on, .confirmed(let game)): .active(game)
-            case (.paused, .confirmed(let game)): .paused(game)
+            case (.on, .provisional), (.on, .confirmed): .active(session.game)
+            case (.paused, _): .paused(session.game)
             }
         guard state != current else { return nil }
         current = state
@@ -116,5 +178,6 @@ struct GameModeResolver {
         app.processIdentifier > 0
             && app.processIdentifier != ownProcessIdentifier
             && app.bundleIdentifier != ownBundleIdentifier
+            && !Self.systemBundleIdentifiers.contains(app.bundleIdentifier ?? "")
     }
 }
