@@ -14,6 +14,16 @@ enum PolicyState: Hashable, Sendable {
     }
 }
 
+/// What made the detector read the state.
+enum ReadTrigger: Sendable {
+    /// gamepolicyd has just posted a state, possibly the same one again.
+    case posted
+    /// Another app came to the front.
+    case appSwitch
+    /// Anything else, such as the start, a wake, an app quitting, the timer or `refresh()`.
+    case other
+}
+
 /// The decisions behind `NotifyGameModeDetector`, kept free of system calls so tests can drive them.
 ///
 /// gamepolicyd says whether Game Mode is on but not for which process, and it has been seen to miss
@@ -58,15 +68,14 @@ struct GameModeResolver {
     ///
     /// - Parameters:
     ///   - policy: The state gamepolicyd reports now.
-    ///   - posted: True when this reading follows a notification, so gamepolicyd has just
-    ///     reported this state, possibly again.
+    ///   - trigger: What made the detector read it.
     ///   - frontmost: The app in front now. Only asked when the game is being identified.
     ///   - coversScreen: Whether a process has a window covering a whole screen. Only asked to
     ///     confirm an "on" that was not just posted.
     ///   - isRunning: Whether a process still exists.
     mutating func update(
         _ policy: PolicyState,
-        posted: Bool,
+        trigger: ReadTrigger,
         frontmost: () -> GameIdentity?,
         coversScreen: (Int32) -> Bool,
         isRunning: (Int32) -> Bool
@@ -74,7 +83,7 @@ struct GameModeResolver {
         switch policy {
         case .off:
             session = .unconfirmed
-        case .on where posted:
+        case .on where trigger == .posted:
             if let candidate = frontmost(), couldBeTheGame(candidate) {
                 session = .confirmed(candidate)
             } else if case .confirmed = session {

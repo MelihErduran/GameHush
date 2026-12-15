@@ -24,12 +24,12 @@ private struct FakeMac {
     /// gamepolicyd posts a state, possibly the same one again.
     mutating func post(_ state: UInt64) -> GameModeState? {
         notifyState = state
-        return read(posted: true)
+        return read(.posted)
     }
 
-    /// A read without a notification: start, wake, app switch, the timer or `refresh()`.
+    /// A read without a notification from gamepolicyd: start, wake, the timer or `refresh()`.
     mutating func recheck() -> GameModeState? {
-        read(posted: false)
+        read(.other)
     }
 
     mutating func launch(_ app: GameIdentity) {
@@ -46,7 +46,7 @@ private struct FakeMac {
         return recheck()
     }
 
-    private mutating func read(posted: Bool) -> GameModeState? {
+    private mutating func read(_ trigger: ReadTrigger) -> GameModeState? {
         let front = frontmost
         let alive = running
         let covers = covering
@@ -54,7 +54,7 @@ private struct FakeMac {
         defer { windowChecks += checks }
         return resolver.update(
             PolicyState(notifyState: notifyState),
-            posted: posted,
+            trigger: trigger,
             frontmost: { front },
             coversScreen: {
                 checks += 1
