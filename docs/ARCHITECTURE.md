@@ -53,7 +53,7 @@ A `deactivate` that succeeded is never repeated in the same run because the file
 
 gamepolicyd says whether Game Mode is on, but not for which process, and it can miss an "off". So `NotifyGameModeDetector` takes the app in front as the game when gamepolicyd *posts* "on", and reports `.inactive` as soon as that process is gone, whatever gamepolicyd says.
 
-The app in front can be the wrong one, or none, at the very moment "on" is posted. So the detector looks again about a second later and takes the app in front then. If there is still no usable app, it reports `.inactive`. Finder, the Dock and other parts of the system are never taken for a game.
+The app in front can be the wrong one, or none, at the very moment "on" is posted. So the detector looks again a second after the last posted "on" or app switch and takes the app in front then. A pause or an "off" cancels that second look. If there is still no usable app, it reports `.inactive`. Finder, the Dock and other parts of the system are never taken for a game.
 
 An "on" that is only *read*, for example at launch, may be left over from a missed "off". It counts only while the app in front has a window covering a whole display, menu bar included, and stops counting as soon as that is no longer so. Native full screen on a display with a notch does not qualify, because its window has the same frame as a maximized one. So if GameHush starts in the middle of such a game, it does nothing until the player leaves the game and comes back.
 
