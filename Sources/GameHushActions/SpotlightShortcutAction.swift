@@ -70,12 +70,16 @@ public struct SpotlightShortcutAction: Action {
             } else {
                 // The user switched it off in System Settings since GameHush turned it off. Also
                 // the answer without a snapshot, or with one written before this value existed.
-                Log.actions.notice("Spotlight shortcut is turned off in System Settings, so it stays off")
+                Log.actions.notice("Spotlight shortcut is turned off in System Settings, so GameHush leaves it as it is")
                 return
             }
         }
+        let wasOn: Bool
         let code: Int32
         do {
+            // Only for the log. The shortcut is turned on either way, in case WindowServer has yet to
+            // handle a request to turn it off that the app sent just before it died.
+            wasOn = try hotKeys.isEnabled(.spotlightSearch)
             code = try hotKeys.setEnabled(.spotlightSearch, true)
         } catch SpotlightShortcutError.unavailable(let detail) {
             // Without the switch, nothing in this login session can have turned the shortcut off:
@@ -86,7 +90,9 @@ public struct SpotlightShortcutAction: Action {
         guard try hotKeys.isEnabled(.spotlightSearch) else {
             throw SpotlightShortcutError.didNotTurnOn(code: code)
         }
-        Log.actions.info("Spotlight shortcut turned on (trigger \(context.trigger.rawValue, privacy: .public))")
+        let change = wasOn ? "was already on" : "turned on"
+        Log.actions.notice(
+            "Spotlight shortcut \(change, privacy: .public) (trigger \(context.trigger.rawValue, privacy: .public))")
     }
 }
 

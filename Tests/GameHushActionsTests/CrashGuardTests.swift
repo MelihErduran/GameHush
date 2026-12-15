@@ -127,16 +127,6 @@ import Testing
         return (CrashRestorer(store: store, action: action, clock: clock), store)
     }
 
-    @Test func followsTheGuardProcessRules() {
-        let (restorer, _) = restorer(.none, action: RecordingAction())
-        #expect(restorer.decision(for: .none) == .nothingToDo)
-        #expect(restorer.decision(for: .record(Self.record([ActionID(rawValue: "hooks")]))) == .nothingToDo)
-        #expect(
-            restorer.decision(for: .record(Self.record([SpotlightShortcutAction.id, ActionID(rawValue: "hooks")])))
-                == .restore(Self.snapshot, game: Self.game))
-        #expect(restorer.decision(for: .unreadable(reason: "damaged")) == .restore(nil, game: nil))
-    }
-
     @Test func restoresTheShortcutWhenTheSessionListsIt() async {
         let action = RecordingAction()
         let (restorer, store) = restorer(.record(Self.record([SpotlightShortcutAction.id])), action: action)
@@ -145,20 +135,17 @@ import Testing
         #expect(store.writeCount == 0)
     }
 
-    @Test func restoresWhenTheSessionIsUnreadable() async {
-        let action = RecordingAction()
-        let (restorer, store) = restorer(.unreadable(reason: "schema 9"), action: action)
-        #expect(await restorer.restoreAfterAppExit())
-        #expect(action.calls == [.init(context: ActionContext(game: nil, trigger: .crashRecovery), snapshot: nil)])
-        #expect(store.writeCount == 0)
-    }
+    /// What the guard can find when there is no snapshot for the shortcut.
+    private static let sessionsWithoutASnapshot: [SessionLoadResult] = [
+        .none, .record(record([ActionID(rawValue: "hooks")])), .unreadable(reason: "schema 9"),
+    ]
 
-    @Test(arguments: [SessionLoadResult.none, .record(record([ActionID(rawValue: "hooks")]))])
-    func doesNothingWhenTheShortcutIsNotListed(load: SessionLoadResult) async {
+    @Test(arguments: zip(sessionsWithoutASnapshot, [nil, game, nil]))
+    func restoresWithoutASnapshotWhenTheSessionHasNone(load: SessionLoadResult, game: GameIdentity?) async {
         let action = RecordingAction()
         let (restorer, store) = restorer(load, action: action)
         #expect(await restorer.restoreAfterAppExit())
-        #expect(action.calls.isEmpty)
+        #expect(action.calls == [.init(context: ActionContext(game: game, trigger: .crashRecovery), snapshot: nil)])
         #expect(store.writeCount == 0)
     }
 
@@ -188,6 +175,45 @@ import Testing
         let (restorer, _) = restorer(.record(Self.record([SpotlightShortcutAction.id])), action: action)
         #expect(await restorer.restoreAfterAppExit())
         #expect(hotKeys.live64)
+    }
+
+    /// For example a session file that was deleted during the game, before the app crashed.
+    @Test(arguments: sessionsWithoutASnapshot, [nil, true] as [Bool?])
+    func turnsTheRealActionBackOnWithoutASnapshot(load: SessionLoadResult, saved: Bool?) async {
+        let hotKeys = FakeHotKeys {
+            $0.live[64] = false
+            $0.saved[64] = saved
+        }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        let (restorer, _) = restorer(load, action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.live64)
+    }
+
+    @Test(arguments: sessionsWithoutASnapshot)
+    func leavesItOffWithoutASnapshotWhenItIsSavedAsOff(load: SessionLoadResult) async {
+        let hotKeys = FakeHotKeys {
+            $0.live[64] = false
+            $0.saved[64] = false
+        }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        let (restorer, _) = restorer(load, action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.live64 == false)
+        #expect(hotKeys.state.withLock { $0.setCalls }.isEmpty)
+    }
+
+    /// The app has undone everything and removed the file, so the shortcut is on. A saved "off"
+    /// that was never applied stays that way.
+    @Test(arguments: [nil, true, false] as [Bool?])
+    func changesNothingAfterACleanQuit(saved: Bool?) async {
+        let hotKeys = FakeHotKeys { $0.saved[64] = saved }
+        let before = hotKeys.state.withLock { ($0.live, $0.saved) }
+        let action = SpotlightShortcutAction(crashGuard: FakeCrashGuard(), hotKeys: hotKeys)
+        let (restorer, store) = restorer(.none, action: action)
+        #expect(await restorer.restoreAfterAppExit())
+        #expect(hotKeys.state.withLock { ($0.live, $0.saved) } == before)
+        #expect(store.writeCount == 0)
     }
 
     @Test func turnsItBackOnWhenItWasSavedAsOffBeforeTheGame() async {
