@@ -107,7 +107,7 @@ private struct WarningLine: View {
 private struct QuitButton: View {
     var body: some View {
         // Goes through applicationShouldTerminate, which restores everything first.
-        Button("Quit GameHush") { NSApplication.shared.terminate(nil) }
+        Button("Quit GameHush") { AppDelegate.quit() }
             .keyboardShortcut("q")
     }
 }

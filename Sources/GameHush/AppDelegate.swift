@@ -68,13 +68,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Quitting
 
+    /// Quits through `applicationShouldTerminate`, and so through `shutdown()`. Use this rather than
+    /// calling `terminate` directly. AppKit waits for `.terminateLater` in a nested event loop inside
+    /// whatever called `terminate`. If that is a block on the main queue, as a dispatch source
+    /// handler is, the main queue and with it the main actor stand still until the reply. The engine
+    /// may need the main actor to shut down, so `terminate` is called from the run loop instead.
+    static func quit() {
+        onMainRunLoop { NSApplication.shared.terminate(nil) }
+    }
+
     /// Every way of quitting ends up here: the menu item, Cmd+Q, logout and restart, and signals.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let shutdown else { return .terminateNow }
         guard !isTerminating else { return .terminateLater }
         isTerminating = true
         Log.app.notice("Quitting: restoring first")
-        Task {
+        // Detached, and replying through the run loop, so that neither the wait nor its limit
+        // depends on the main queue being serviced.
+        Task.detached {
             switch await shutdown.run() {
             case .finished:
                 Log.app.notice("Restored. Quitting.")
@@ -83,9 +94,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "Restoring took longer than \(ShutdownCoordinator.defaultLimit, privacy: .public). Quitting anyway; the session file keeps what is left."
                 )
             }
-            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+            Self.onMainRunLoop { NSApplication.shared.reply(toApplicationShouldTerminate: true) }
         }
         return .terminateLater
+    }
+
+    /// Runs `body` on the main thread as a run loop block in any common mode, which includes
+    /// AppKit's modal wait for the termination reply, and not as a block on the main queue.
+    private nonisolated static func onMainRunLoop(_ body: @escaping @MainActor @Sendable () -> Void) {
+        let mainLoop = CFRunLoopGetMain()
+        CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated(body)
+        }
+        CFRunLoopWakeUp(mainLoop)
     }
 
     private func installSignalHandlers() {
@@ -104,7 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleSignal(_ signalNumber: Int32) {
         Log.app.notice("Received signal \(signalNumber, privacy: .public)")
         guard !isTerminating else { return }
-        NSApplication.shared.terminate(nil)
+        Self.quit()
     }
 
     // MARK: Instance lock

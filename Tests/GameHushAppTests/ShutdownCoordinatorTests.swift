@@ -3,7 +3,6 @@ import Testing
 
 @testable import GameHush
 
-@MainActor
 @Suite struct ShutdownCoordinatorTests {
     @Test func runsTheOperationOnceForEveryCaller() async {
         let calls = Mutex(0)
