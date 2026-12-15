@@ -161,6 +161,24 @@ private let game = GameIdentity(bundleIdentifier: "com.example.game", name: "Exa
         #expect(folder.evidence("term") == "cleaned\n")
     }
 
+    /// The app ignores SIGTERM and handles it with a dispatch source. Ignored signals survive exec,
+    /// so without a reset the polite stop would do nothing. A non-interactive shell cannot even
+    /// trap a signal that was ignored when it started, so the trap firing proves the reset.
+    @Test func sigtermWorksEvenThoughTheAppIgnoresIt() async throws {
+        let folder = try ScriptFolder()
+        defer { folder.remove() }
+        try folder.add("tidy", #"trap 'echo cleaned > "$OUT/term"; exit 0' TERM; sleep 60"#)
+        let runner = HookRunner(timeout: .milliseconds(500), killGracePeriod: .seconds(5))
+
+        let previous = signal(SIGTERM, SIG_IGN)
+        defer { signal(SIGTERM, previous) }
+        let start = ContinuousClock.now
+        let results = await runner.run(.on, in: folder.hooks, game: game)
+        #expect(results.map(\.outcome) == [.timedOut])
+        #expect(folder.evidence("term") == "cleaned\n")
+        #expect(ContinuousClock.now - start < .seconds(4), "SIGTERM alone ended it, no SIGKILL after the grace period")
+    }
+
     @Test func aChildIgnoringSigtermIsKilled() async throws {
         let folder = try ScriptFolder()
         defer { folder.remove() }
