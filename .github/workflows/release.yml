@@ -1,7 +1,9 @@
 name: Release
 
 # Push a tag such as v1.2.3. The tests run, the app is packaged, and the zip and its checksum are
-# attached to the GitHub release for that tag, which is created if it does not exist yet.
+# attached to the GitHub release for that tag. If there is no release yet, it is created with the
+# files, the title "GameHush 1.2.3" and short notes. If there is one, only the files are replaced,
+# so notes edited by hand stay.
 on:
   push:
     tags: ["v*"]
@@ -66,13 +68,32 @@ jobs:
         working-directory: dist
         run: sha256sum --check GameHush-*.zip.sha256
 
+      # gh release create keeps a new release as a draft until the files are uploaded, so it is
+      # never public without them. The links go to headings in README.md at this tag: if a heading
+      # is renamed, change its link here too.
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          version="${TAG#v}"
+          files=("dist/GameHush-$version.zip" "dist/GameHush-$version.zip.sha256")
+          readme="$GITHUB_SERVER_URL/$GH_REPO/blob/$TAG/README.md"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            exit 0
           fi
-          gh release upload "$TAG" dist/GameHush-*.zip dist/GameHush-*.zip.sha256 --clobber
+
+          gh release create "$TAG" "${files[@]}" --verify-tag --title "GameHush $version" --notes-file - <<EOF
+          GameHush is a menu bar app that turns off the Spotlight shortcut while you play a game on your Mac and turns it back on when you stop.
+
+          It needs macOS 26 or later and a Mac with Apple silicon.
+
+          Download GameHush-$version.zip below, not "Source code", which GitHub adds to every release.
+
+          Apple has not notarized GameHush, so macOS blocks it the first time you open it. The [install steps]($readme#install) show how to open it anyway.
+
+          To report a bug, follow [Reporting a bug]($readme#reporting-a-bug) in the README.
+          EOF
