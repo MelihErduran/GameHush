@@ -73,7 +73,7 @@ final class Gate: Sendable {
 /// An action that records every call in the `World` and can fail or be held mid-call.
 final class MockAction: Action {
     enum Hold: Sendable {
-        case no
+        case never
         /// Stays in the call until the gate opens, whatever happens to the task.
         case ignoringCancellation
         /// Stays in the call until the gate opens or the task is cancelled; then throws
@@ -87,8 +87,8 @@ final class MockAction: Action {
         /// The next this many calls throw.
         var activateFailures = 0
         var deactivateFailures = 0
-        var holdActivate = Hold.no
-        var holdDeactivate = Hold.no
+        var holdActivate = Hold.never
+        var holdDeactivate = Hold.never
         /// `Task.yield()`s inside every call, so that calls stay in flight for a while
         /// without any real waiting.
         var yields = 0
@@ -144,7 +144,7 @@ final class MockAction: Action {
             return (behavior.holdActivate, fails, behavior.yields)
         }
         await spin(yields)
-        if hold != .no, !(await activateGate.pass(respondToCancellation: hold == .respondingToCancellation)) {
+        if hold != .never, !(await activateGate.pass(respondToCancellation: hold == .respondingToCancellation)) {
             world.callEnded(id, .activateEnded(id, .cancelled))
             throw CancellationError()
         }
@@ -163,7 +163,7 @@ final class MockAction: Action {
             return (behavior.holdDeactivate, fails, behavior.yields)
         }
         await spin(yields)
-        if hold != .no, !(await deactivateGate.pass(respondToCancellation: hold == .respondingToCancellation)) {
+        if hold != .never, !(await deactivateGate.pass(respondToCancellation: hold == .respondingToCancellation)) {
             world.callEnded(id, .deactivateEnded(id, .cancelled))
             throw CancellationError()
         }
