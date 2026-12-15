@@ -53,7 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let engine = environment.makeEngine(environment.paths)
-        let startTask = Task { await engine.start() }
+        // Detached so that it does not wait for the main run loop to start.
+        let startTask = Task.detached { await engine.start() }
         // Waiting for start() first means shutdown() never overlaps crash recovery, and a quit
         // during recovery cannot leave the engine listening after shutdown() has returned.
         shutdown = ShutdownCoordinator {

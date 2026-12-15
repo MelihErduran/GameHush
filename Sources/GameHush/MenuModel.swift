@@ -17,13 +17,12 @@ final class MenuModel {
 
     @ObservationIgnored private let engine: any AutomationControlling
     @ObservationIgnored private let paths: AppPaths
-    @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var menuObserver: (any NSObjectProtocol)?
 
     init(engine: any AutomationControlling, paths: AppPaths) {
         self.engine = engine
         self.paths = paths
-        statusTask = Task { [weak self, engine] in
+        Task { [weak self, engine] in
             for await status in await engine.statusUpdates() {
                 guard let self else { return }
                 self.status = status
