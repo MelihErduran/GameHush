@@ -5,24 +5,29 @@ import Testing
 @testable import GameHushEngine
 
 @Suite struct UserDefaultsSettingsTests {
-    /// A fixed name per test, emptied before and after, so repeated runs leave at most one empty
-    /// file in ~/Library/Preferences rather than one per run.
-    private func withSettings(suite: String, _ body: (UserDefaultsSettings) -> Void) {
-        let suite = "GameHushEngineTests.\(suite)"
-        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    /// A throwaway domain of its own per test, so that parallel runs cannot disturb each other.
+    ///
+    /// Named by an absolute path, so that its file lives in a temporary folder instead of
+    /// ~/Library/Preferences. A named domain cannot be cleaned up reliably: cfprefsd writes an empty
+    /// file for it some time after `removePersistentDomain`, sometimes only when the test process
+    /// exits, after the test has already deleted the file.
+    private func withSettings(_ body: (UserDefaultsSettings) throws -> Void) throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let suite = directory.appending(path: "GameHushEngineTests.\(UUID().uuidString)").path
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
-        body(UserDefaultsSettings(suiteName: suite))
+        try body(UserDefaultsSettings(suiteName: suite))
     }
 
-    @Test func untouchedActionsAreEnabledAndAutomationRuns() {
-        withSettings(suite: "defaults") { settings in
+    @Test func untouchedActionsAreEnabledAndAutomationRuns() throws {
+        try withSettings { settings in
             #expect(settings.isActionEnabled(ActionID(rawValue: "anything")))
             #expect(settings.isAutomationPaused() == false)
         }
     }
 
-    @Test func remembersChoices() {
-        withSettings(suite: "choices") { settings in
+    @Test func remembersChoices() throws {
+        try withSettings { settings in
             let id = ActionID(rawValue: "spotlight-shortcut")
             settings.setAction(id, enabled: false)
             #expect(settings.isActionEnabled(id) == false)
