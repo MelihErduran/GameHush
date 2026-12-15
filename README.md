@@ -73,7 +73,7 @@ The menu:
 
 ### During a game
 
-- When the game goes full screen and macOS turns Game Mode on, the shortcut goes off. In testing, that took about a tenth of a second.
+- When the game goes full screen and macOS turns Game Mode on, the shortcut goes off. In testing, that took about a tenth of a second. Your "on" scripts run about a second later, once GameHush knows which game it is.
 - When you switch away from the game, macOS pauses Game Mode. Switching away means Command-Tab, or opening the Game Mode controls over the game. The shortcut comes back at once, so Spotlight works in other apps, and it goes off again when you return. Your "off" scripts wait 15 seconds. If you return sooner, they don't run. If you are away longer, they run, and your "on" scripts run again when you return.
 - When you quit the game, the shortcut comes back at once and your "off" scripts run.
 - When you turn Game Mode off yourself, the shortcut comes back too, even if you stay in the game. When your "off" scripts run in that case has not been checked.
@@ -85,7 +85,7 @@ GameHush turns off only the shortcut for Show Spotlight search, which is Command
 
 Hooks are your own scripts. GameHush runs them when a game starts and ends. Choose **Open hooks folder** in the menu to find them:
 
-- `~/Library/Application Support/GameHush/hooks/on.d`: run when Game Mode turns on for a game.
+- `~/Library/Application Support/GameHush/hooks/on.d`: run when Game Mode turns on for a game, as soon as GameHush knows which game it is. When a game starts, that takes about a second.
 - `~/Library/Application Support/GameHush/hooks/off.d`: run when the game ends. They also run after 15 seconds away from the game, when you turn off Run my scripts or pause automation, when you choose Restore everything now, and when you quit GameHush. They run only if the "on" scripts ran first. If GameHush crashed, they run the next time it starts.
 
 Rules:
@@ -152,7 +152,7 @@ Both examples were run with GameHush's own script runner under the same conditio
 
 ## How detection works
 
-macOS has no public way to ask whether Game Mode is on. GameHush listens for a notification that macOS sends when Game Mode changes. Apple does not document this notification, so a macOS update could change or remove it. If the notification is removed, GameHush sees Game Mode as always off and does nothing. When Game Mode turns on, GameHush takes the app in front as the game. When that app quits, GameHush treats Game Mode as off, even if macOS does not say so.
+macOS has no public way to ask whether Game Mode is on. GameHush listens for a notification that macOS sends when Game Mode changes. Apple does not document this notification, so a macOS update could change or remove it. If the notification is removed, GameHush sees Game Mode as always off and does nothing. When Game Mode turns on, GameHush takes the app in front as the game. At that moment macOS may still report the app you came from, such as a launcher or a browser. So GameHush looks again about a second later and takes the app in front then. Your scripts wait until GameHush knows which game it is. When the game quits, GameHush treats Game Mode as off, even if macOS does not say so.
 
 - **Open GameHush before the game.** Open it during a native full-screen game on a display with a notch, and it does nothing until you leave the game and come back. With a borderless full-screen game, it worked at once.
 - Tested only on macOS 27.2.1 with one display. Not tested on macOS 26 or with a second display.
