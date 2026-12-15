@@ -71,7 +71,8 @@ The menu:
 
 - When the game goes full screen and macOS turns Game Mode on, the shortcut goes off. In testing, that took about a tenth of a second.
 - When you switch away from the game, macOS pauses Game Mode. Switching away means Command-Tab, or opening the Game Mode controls over the game. The shortcut comes back at once, so Spotlight works in other apps, and it goes off again when you return. Your "off" scripts wait 15 seconds. If you return sooner, they don't run. If you are away longer, they run, and your "on" scripts run again when you return.
-- When you quit the game, or turn Game Mode off yourself, the shortcut comes back at once and your "off" scripts run.
+- When you quit the game, the shortcut comes back at once and your "off" scripts run.
+- When you turn Game Mode off yourself, the shortcut comes back too, even if you stay in the game. When your "off" scripts run in that case has not been checked.
 
 GameHush turns off only the shortcut for Show Spotlight search, which is Command-Space unless you changed it. The Finder search window shortcut stays on. If you turned the Spotlight shortcut off yourself in System Settings, GameHush leaves it off. That includes turning it off during a game.
 
@@ -195,23 +196,23 @@ If Command-Space still does nothing after a game, try these in order:
 
 Open an issue at <https://github.com/MelihErduran/GameHush/issues>. Say what you did, what happened, your macOS version, and the game. Attach GameHush's log.
 
-Most of the detail in the log, including your scripts' output, is at the "info" level. macOS keeps those messages only for a short time. On the test Mac, they were gone within ten minutes. Collect the log while you reproduce the problem. In Terminal, run:
+In Terminal, run:
+
+```sh
+/usr/bin/log show --last 1h --info --predicate 'subsystem == "io.github.meliherduran.GameHush"' > ~/GameHush-log.txt
+```
+
+Change `1h` to go back further, for example `--last 1d`. macOS keeps the main events, such as each time the shortcut was turned off or back on. Finer detail, including your scripts' output, is gone within minutes. If you can make the problem happen again, start this first, reproduce the problem, then press Control-C:
 
 ```sh
 /usr/bin/log stream --level info --predicate 'subsystem == "io.github.meliherduran.GameHush"' > ~/GameHush-log.txt
-```
-
-Reproduce the problem, then press Control-C in Terminal. If you can't reproduce it, run this as soon as possible after it happened:
-
-```sh
-/usr/bin/log show --last 30m --info --predicate 'subsystem == "io.github.meliherduran.GameHush"' > ~/GameHush-log.txt
 ```
 
 Either way, the log ends up in `GameHush-log.txt` in your home folder. It contains the names of the games you played and your scripts' output, so read it before you attach it. Type `/usr/bin/log` in full, because zsh, the shell Terminal uses by default, has a different command called `log`.
 
 ## Spotlight indexing
 
-GameHush does not pause Spotlight indexing. `mdutil -i off` erases the index instead of pausing it, so it would have to be rebuilt after every game.
+GameHush does not pause Spotlight indexing. In tests on a disk image, `mdutil -i off` erased the index instead of pausing it, so macOS would have to rebuild it after every game.
 
 ## Privacy
 
