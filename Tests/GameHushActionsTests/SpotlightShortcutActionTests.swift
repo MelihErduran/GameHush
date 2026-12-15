@@ -191,6 +191,22 @@ import Testing
         try await makeAction(hotKeys: hotKeys).deactivate(context, restoring: nil)
     }
 
+    // MARK: interruptions
+
+    @Test func interruptionsPassOnEachLossOfTheGuard() async {
+        let crashGuard = FakeCrashGuard()
+        let hotKeys = FakeHotKeys(log: log) { $0.live[64] = false }
+        crashGuard.lossReports.yield()
+        var messages = makeAction(hotKeys: hotKeys, crashGuard: crashGuard).interruptions().makeAsyncIterator()
+        #expect(await messages.next() == SpotlightShortcutAction.guardLostMessage)
+        crashGuard.lossReports.yield()
+        #expect(await messages.next() == SpotlightShortcutAction.guardLostMessage)
+        crashGuard.lossReports.finish()
+        #expect(await messages.next() == nil)
+        // Turning the shortcut back on is up to the engine.
+        #expect(log.events == [])
+    }
+
     // MARK: Scope
 
     @Test func onlyTheSpotlightShortcutIsEverChanged() async throws {

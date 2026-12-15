@@ -22,6 +22,7 @@ public struct SpotlightShortcutAction: Action {
     /// The user's saved `enabled` flag at capture: "true", "false" or "missing".
     static let savedEnabledKey = "savedEnabled"
     static let noSavedSetting = "missing"
+    static let guardLostMessage = "The Spotlight shortcut was turned back on because the safety helper stopped."
 
     public init(crashGuard: any CrashGuarding) {
         self.init(crashGuard: crashGuard, hotKeys: SkyLightHotKeys())
@@ -93,6 +94,15 @@ public struct SpotlightShortcutAction: Action {
         let change = wasOn ? "was already on" : "turned on"
         Log.actions.notice(
             "Spotlight shortcut \(change, privacy: .public) (trigger \(context.trigger.rawValue, privacy: .public))")
+    }
+
+    public func interruptions() -> AsyncStream<String> {
+        let losses = crashGuard.losses()
+        // The closure makes one element per call, so each call waits for the next loss.
+        return AsyncStream {
+            for await _ in losses { return Self.guardLostMessage }
+            return nil
+        }
     }
 }
 

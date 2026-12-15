@@ -210,4 +210,8 @@ private struct GuardOnlyUndoes: CrashGuarding {
     func ensureRunning() async throws {
         throw SpotlightShortcutError.crashGuardNotRunning(detail: "the guard never turns the shortcut off")
     }
+
+    func losses() -> AsyncStream<Void> {
+        AsyncStream { $0.finish() }
+    }
 }

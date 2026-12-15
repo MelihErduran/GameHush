@@ -72,6 +72,9 @@ final class FakeCrashGuard: CrashGuarding {
     }
 
     let state: Mutex<State>
+    /// Yield to it to report a loss.
+    let lossReports: AsyncStream<Void>.Continuation
+    private let lossStream: AsyncStream<Void>
     private let log: EventLog
 
     init(log: EventLog = EventLog(), _ configure: (inout State) -> Void = { _ in }) {
@@ -79,9 +82,12 @@ final class FakeCrashGuard: CrashGuarding {
         configure(&state)
         self.state = Mutex(state)
         self.log = log
+        (lossStream, lossReports) = AsyncStream.makeStream()
     }
 
     var calls: Int { state.withLock { $0.calls } }
+
+    func losses() -> AsyncStream<Void> { lossStream }
 
     func ensureRunning() async throws {
         log.append("ensureRunning")

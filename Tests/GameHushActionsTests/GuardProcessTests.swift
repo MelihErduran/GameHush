@@ -1,4 +1,5 @@
 import Foundation
+import GameHushCore
 import Testing
 
 @testable import GameHushActions
@@ -8,10 +9,12 @@ import Testing
 @Suite(.timeLimit(.minutes(1))) struct GuardProcessTests {
     private let directory: URL
     private let sessionFile: URL
+    private let script: URL
 
     init() throws {
         directory = try makeTemporaryDirectory()
         sessionFile = directory.appending(path: "session.json")
+        script = directory.appending(path: "guard.sh")
     }
 
     /// A guard that reports ready and stays until killed.
@@ -20,8 +23,7 @@ import Testing
         exec sleep 600
         """
 
-    private func makeGuard(_ body: String) throws -> URL {
-        let script = directory.appending(path: "guard-\(UUID().uuidString).sh")
+    private func writeScript(_ body: String) throws {
         let text = """
             #!/bin/sh
             cd '\(directory.path)' || exit 99
@@ -32,19 +34,19 @@ import Testing
             """
         try text.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
-        return script
     }
 
-    /// Runs `test` with a `GuardProcess` for a script with `body`. By default restarts wait no real
-    /// time and the ready timeout never fires.
+    /// Runs `test` with a `GuardProcess` for a script with `body`. By default no ready timeout ever
+    /// fires.
     private func withGuard(
         _ body: String,
         timeout: Duration = .seconds(30),
-        clock: RecordingClock = RecordingClock(neverEndingFrom: .seconds(30)),
+        clock: RecordingClock = RecordingClock(neverEndingFrom: .seconds(2)),
         _ test: (GuardProcess) async throws -> Void
     ) async throws {
+        try writeScript(body)
         let guardProcess = GuardProcess(
-            executableURL: try makeGuard(body), sessionFile: sessionFile, readyTimeout: timeout, clock: clock)
+            executableURL: script, sessionFile: sessionFile, readyTimeout: timeout, clock: clock)
         do {
             try await test(guardProcess)
         } catch {
@@ -74,6 +76,18 @@ import Testing
         }
         try #require(found, "no new guard after \(old)")
         return try #require(await guardProcess.runningGuardPID)
+    }
+
+    /// Waits for a loss. The suite's time limit ends the wait if there is none.
+    private func waitForLoss(of guardProcess: GuardProcess) async -> Bool {
+        for await _ in guardProcess.losses() { return true }
+        return false
+    }
+
+    /// Stops supervision, and returns whether a loss was reported that the test has not waited for.
+    private func stopAndCheckForLoss(of guardProcess: GuardProcess) async -> Bool {
+        await guardProcess.stopSupervising()
+        return await waitForLoss(of: guardProcess)
     }
 
     // MARK: Starting
@@ -133,8 +147,8 @@ import Testing
             await #expect(throws: GuardLaunchError.quit(status: "exited with status 69")) {
                 try await guardProcess.ensureRunning()
             }
-            // A guard that never reported ready is not restarted: the caller has the error.
-            #expect(await guardProcess.supervision.isRestarting == false)
+            // A guard that never reported ready is neither replaced nor lost: the caller has the error.
+            #expect(await stopAndCheckForLoss(of: guardProcess) == false)
             #expect(startedPIDs.count == 1)
         }
     }
@@ -204,58 +218,109 @@ import Testing
         }
     }
 
-    @Test func waitsLongerWhileGuardsKeepDyingSoonAfterStarting() async throws {
-        let clock = RecordingClock(neverEndingFrom: .seconds(30))
+    @Test func replacesAGuardAgainOnceItHasLivedLongEnough() async throws {
+        let clock = RecordingClock(neverEndingFrom: .seconds(2))
         try await withGuard(Self.readyGuard, clock: clock) { guardProcess in
             try await guardProcess.ensureRunning()
             let first = try #require(await guardProcess.runningGuardPID)
-
             kill(first, SIGKILL)
             let second = try await newGuard(after: first, in: guardProcess)
-            #expect(clock.recordedSleeps == [])
-            #expect(await guardProcess.supervision.quickFailures == 1)
 
+            clock.advance(by: GuardProcess.replacementTrialPeriod)
             kill(second, SIGKILL)
             let third = try await newGuard(after: second, in: guardProcess)
-            #expect(clock.recordedSleeps == [.seconds(1)])
-            #expect(await guardProcess.supervision.quickFailures == 2)
-
-            // A guard that lived past the window starts a new row: restarted at once.
-            clock.advance(by: GuardProcess.quickExitWindow)
-            kill(third, SIGKILL)
-            _ = try await newGuard(after: third, in: guardProcess)
-            #expect(clock.recordedSleeps == [.seconds(1)])
-            #expect(await guardProcess.supervision.quickFailures == 1)
+            #expect(startedPIDs == [first, second, third])
+            #expect(await stopAndCheckForLoss(of: guardProcess) == false)
         }
     }
 
-    @Test func stopsRestartingAGuardThatKeepsDying() async throws {
-        let clock = RecordingClock(neverEndingFrom: .seconds(30))
-        try await withGuard("echo ready\nexit 0", clock: clock) { guardProcess in
+    @Test func aReplacementThatDiesSoonIsALoss() async throws {
+        let clock = RecordingClock(neverEndingFrom: .seconds(2))
+        try await withGuard(Self.readyGuard, clock: clock) { guardProcess in
             try await guardProcess.ensureRunning()
-            let gaveUp = await eventually {
-                let state = await guardProcess.supervision
-                return state.quickFailures == 4 && !state.isRestarting
-            }
-            try #require(gaveUp)
-            #expect(startedPIDs.count == 4)
-            #expect(clock.recordedSleeps == [.seconds(1), .seconds(5)])
-            #expect(await guardProcess.runningGuardPID == nil)
+            let first = try #require(await guardProcess.runningGuardPID)
+            kill(first, SIGKILL)
+            let second = try await newGuard(after: first, in: guardProcess)
+            clock.advance(by: GuardProcess.replacementTrialPeriod - .seconds(1))
+            kill(second, SIGKILL)
 
-            // The app asking again starts a guard, and a new row of restarts.
+            #expect(await waitForLoss(of: guardProcess))
+            #expect(await guardProcess.isIdle)
+            #expect(startedPIDs == [first, second])
+
+            // Asking again starts a guard, which is replaced once like the first.
             try await guardProcess.ensureRunning()
-            let gaveUpAgain = await eventually {
-                let state = await guardProcess.supervision
-                return state.quickFailures == 4 && !state.isRestarting && startedPIDs.count == 8
-            }
-            #expect(gaveUpAgain)
+            let third = try #require(await guardProcess.runningGuardPID)
+            kill(third, SIGKILL)
+            let fourth = try await newGuard(after: third, in: guardProcess)
+            #expect(startedPIDs == [first, second, third, fourth])
+            #expect(await stopAndCheckForLoss(of: guardProcess) == false)
+        }
+    }
+
+    @Test func aReplacementThatIsNotReadyInTimeIsALoss() async throws {
+        // The first start never times out, and the replacement does at once.
+        let clock = RecordingClock(neverEndingFrom: .seconds(30))
+        let body = "if [ -e started ]; then exec sleep 600; fi\ntouch started\n\(Self.readyGuard)"
+        try await withGuard(body, clock: clock) { guardProcess in
+            try await guardProcess.ensureRunning()
+            kill(try #require(await guardProcess.runningGuardPID), SIGKILL)
+
+            #expect(await waitForLoss(of: guardProcess))
+            #expect(await guardProcess.isIdle)
+            #expect(clock.recordedSleeps == [.seconds(2)])
             for pid in startedPIDs {
                 #expect(kill(pid, 0) == -1 && errno == ESRCH)
             }
         }
     }
 
-    @Test func aRestartAndEnsureRunningAtOnceStartOneGuard() async throws {
+    /// For example because the app was moved or replaced while it runs.
+    @Test func aReplacementThatCannotBeStartedInterruptsTheAction() async throws {
+        try await withGuard(Self.readyGuard) { guardProcess in
+            let hotKeys = FakeHotKeys()
+            let action = SpotlightShortcutAction(crashGuard: guardProcess, hotKeys: hotKeys)
+            var interruptions = action.interruptions().makeAsyncIterator()
+            try await action.activate(ActionContext(game: nil, trigger: .gameStarted))
+
+            try FileManager.default.removeItem(at: script)
+            kill(try #require(await guardProcess.runningGuardPID), SIGKILL)
+            #expect(await interruptions.next() == SpotlightShortcutAction.guardLostMessage)
+            #expect(await guardProcess.isIdle)
+            // Turning the shortcut back on is up to the engine.
+            #expect(hotKeys.live64 == false)
+        }
+    }
+
+    /// Guards that die as soon as they are ready, perhaps before `ensureRunning` returns, and a loss
+    /// that nobody has asked for yet.
+    @Test func aLossIsKeptUntilSomeoneListens() async throws {
+        try await withGuard("echo ready\nexit 0") { guardProcess in
+            for round in 1...2 {
+                try await guardProcess.ensureRunning()
+                let isOver = await eventually { await guardProcess.isIdle }
+                #expect(isOver)
+                #expect(startedPIDs.count == 2 * round)
+                #expect(await waitForLoss(of: guardProcess))
+            }
+            for pid in startedPIDs {
+                #expect(kill(pid, 0) == -1 && errno == ESRCH)
+            }
+        }
+    }
+
+    @Test func aDeliberateStopIsNotALoss() async throws {
+        try await withGuard(Self.readyGuard) { guardProcess in
+            try await guardProcess.ensureRunning()
+            let pid = try #require(await guardProcess.runningGuardPID)
+            await guardProcess.stopSupervising()
+            killAndCollect(pid)
+            #expect(await waitForLoss(of: guardProcess) == false)
+            #expect(startedPIDs == [pid])
+        }
+    }
+
+    @Test func ensureRunningWaitsForAReplacementThatIsStarting() async throws {
         try await withGuard("sleep 0.2\n" + Self.readyGuard) { guardProcess in
             try await guardProcess.ensureRunning()
             let first = try #require(await guardProcess.runningGuardPID)
@@ -268,13 +333,44 @@ import Testing
                 }
                 try await group.waitForAll()
             }
-            let settled = await eventually {
-                let pid = await guardProcess.runningGuardPID
-                let isRestarting = await guardProcess.supervision.isRestarting
-                return pid != nil && pid != first && !isRestarting
-            }
-            #expect(settled)
+            let second = await guardProcess.runningGuardPID
+            #expect(second != nil && second != first)
+            #expect(await stopAndCheckForLoss(of: guardProcess) == false)
             #expect(startedPIDs.count == 2)
+        }
+    }
+
+    /// The result is the same whether the exit event or `ensureRunning` notices the death first.
+    @Test func ensureRunningRightAfterALossStartsANewGuard() async throws {
+        try await withGuard(Self.readyGuard) { guardProcess in
+            try await guardProcess.ensureRunning()
+            let first = try #require(await guardProcess.runningGuardPID)
+            kill(first, SIGKILL)
+            let second = try await newGuard(after: first, in: guardProcess)
+            kill(second, SIGKILL)
+            waitForExitWithoutCollecting(second)
+
+            try await guardProcess.ensureRunning()
+            let third = try #require(await guardProcess.runningGuardPID)
+            #expect(await waitForLoss(of: guardProcess))
+            #expect(startedPIDs == [first, second, third])
+        }
+    }
+
+    /// Whoever asked gets the error, and whoever relied on the guard that died is told of the loss.
+    @Test func ensureRunningFailsTogetherWithTheReplacement() async throws {
+        let body = "if [ -e started ]; then sleep 0.2; exit 69; fi\ntouch started\n\(Self.readyGuard)"
+        try await withGuard(body) { guardProcess in
+            try await guardProcess.ensureRunning()
+            let first = try #require(await guardProcess.runningGuardPID)
+            kill(first, SIGKILL)
+            waitForExitWithoutCollecting(first)
+
+            await #expect(throws: GuardLaunchError.quit(status: "exited with status 69")) {
+                try await guardProcess.ensureRunning()
+            }
+            #expect(await waitForLoss(of: guardProcess))
+            #expect(await guardProcess.isIdle)
         }
     }
 
