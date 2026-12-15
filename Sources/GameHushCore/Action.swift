@@ -42,6 +42,8 @@ public enum ActionTrigger: String, Hashable, Sendable {
     case appTerminating
     /// An earlier run ended without restoring.
     case crashRecovery
+    /// The action said through `interruptions()` that it cannot stay applied.
+    case interrupted
 }
 
 public struct ActionContext: Hashable, Sendable {
@@ -84,4 +86,18 @@ public protocol Action: Sendable {
     /// different process from the one that activated. A nil snapshot means the saved state was
     /// lost or never existed: go back to what the user has configured, or do nothing if unsure.
     func deactivate(_ context: ActionContext, restoring snapshot: ActionSnapshot?) async throws
+
+    /// Short, user-readable messages, each saying that the applied change can no longer be kept
+    /// safely. The engine then undoes the action, shows the message, and does not apply the action
+    /// again until the next `.active` or until the user switches it on. A message that arrives
+    /// while the action is neither applied nor being applied is ignored.
+    /// The engine calls this once, before anything else.
+    func interruptions() -> AsyncStream<String>
+}
+
+extension Action {
+    /// For actions that can always stay applied.
+    public func interruptions() -> AsyncStream<String> {
+        AsyncStream { $0.finish() }
+    }
 }

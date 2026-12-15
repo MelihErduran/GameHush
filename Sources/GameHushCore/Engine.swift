@@ -11,7 +11,8 @@ public struct ActionStatus: Identifiable, Hashable, Sendable {
     public var descriptor: ActionDescriptor
     public var isEnabled: Bool
     public var isApplied: Bool
-    /// Short, user-readable. Cleared by the next success.
+    /// Short, user-readable. Cleared by the next success, when the user switches the action on or
+    /// off, and by "Restore everything now" once the action is undone.
     public var lastError: String?
 
     public var id: ActionID { descriptor.id }
@@ -27,7 +28,8 @@ public struct ActionStatus: Identifiable, Hashable, Sendable {
 public struct EngineStatus: Hashable, Sendable {
     public var gameMode: GameModeState
     public var isAutomationPaused: Bool
-    /// True after "Restore everything now" during a game: nothing is reapplied until it ends.
+    /// True after "Restore everything now" during a game: nothing is reapplied until that game ends
+    /// or a different one becomes active.
     public var isHeldUntilNextGame: Bool
     public var actions: [ActionStatus]
 

@@ -7,7 +7,7 @@ GameHush watches macOS Game Mode. While it is on, every enabled *action* is appl
 **GameHush must never leave a Mac changed.** Everything below serves that rule, and it wins over speed, features and tidiness. In practice:
 
 1. What is needed to undo a change is on disk before the change is made. If it cannot be saved, the change is not made.
-2. The shortcut is only turned off while the guard process is confirmed to be running.
+2. The shortcut is only turned off while the guard process is confirmed to be running. If the guard is lost and cannot be replaced at once, the shortcut comes back on.
 3. The record on disk is removed only after the undo has succeeded.
 4. When the state is unknown, treat Game Mode as off and undo.
 5. A choice the user made is not ours to undo. If the shortcut was already off, leave it off.
@@ -29,15 +29,21 @@ Everything depends on `GameHushCore`. The engine knows actions only through the 
 
 **When an action should be applied.** All of these hold: automation is not paused, the action is enabled, the engine is not held, and Game Mode is `.active`. During `.paused`, an action that is already applied stays applied if its behavior is `.undoAfterGracePeriod` and the grace period (15 s) has not run out. The period starts when the pause starts and is cancelled by `.active`. A pause never applies anything new. `.inactive` ends the grace period at once.
 
-**Applying.** `captureState()`, save the record, `activate`. A nil snapshot means nothing is recorded and the action is not applied. If `activate` throws, undo it with the snapshot and report the error. After a nil snapshot or any failure on the way, do not try to apply the action again until the next `.active`.
+**Applying.** `captureState()`, save the record, `activate`. A nil snapshot means nothing is recorded and the action is not applied. If `activate` throws, undo it with the snapshot and report the error. After a nil snapshot or any failure on the way, do not try to apply the action again until the next `.active` or until the user switches the action on.
 
 **Undoing.** `deactivate`, then remove that action from the record. When the last one is gone, the file is deleted. If `deactivate` throws, keep the record, report the error, and try again: wait 1, 5 and 30 seconds between attempts, then 60 seconds each time, until it succeeds. An action that still has to be undone is never applied on top of that. If it is wanted again, the undo is tried at once and has to succeed first, so a recorded snapshot is never replaced by a newer one.
+
+A `deactivate` that succeeded is never repeated in the same run because the file could not be written, for example on a full disk. The action leaves the record in memory at once, and only the write is tried again, with the same waits. Until that works, the file may list an action that is already undone. Undoing it once more at the next launch is safe.
+
+**Interruptions.** An action can report that it can no longer stay applied, as the shortcut action does when the guard is lost. The engine undoes it at once, shows the message, and treats it like a failure to apply.
+
+**Errors.** An error stays in the menu after the game, so that the player sees it. The next success clears it, and so does switching the action on or off, or "Restore everything now" once the action is undone.
 
 **Concurrency.** Calls to one action never overlap, and the latest wanted state wins. Different actions do not wait for each other, so a slow script cannot delay the shortcut. If an action is no longer wanted while `activate` is running, the engine cancels that task and then undoes it.
 
 **Start.** Before listening to the detector, undo everything in a leftover record with the trigger `.crashRecovery` and the recorded game, whatever the settings say. If the record is unreadable, undo every known action with a nil snapshot, and keep the file and apply nothing new until that has worked. Entries for unknown actions are logged and dropped.
 
-**Restore everything.** Undo every action, passing a nil snapshot for those that have no record. If a game is running, hold until the next `.inactive`.
+**Restore everything.** Undo every action, passing a nil snapshot for those that have no record. If a game is running, hold until the next `.inactive` or until a different known game becomes `.active`.
 
 **Shutdown.** Stop listening, undo everything, return. Anything that failed stays in the record for the guard or the next launch.
 
@@ -47,11 +53,15 @@ Everything depends on `GameHushCore`. The engine knows actions only through the 
 
 gamepolicyd says whether Game Mode is on, but not for which process, and it can miss an "off". So `NotifyGameModeDetector` takes the app in front as the game when gamepolicyd *posts* "on", and reports `.inactive` as soon as that process is gone, whatever gamepolicyd says.
 
-An "on" that is only *read*, for example at launch, may be left over from a missed "off". It counts only if the app in front has a window covering a whole display, menu bar included. Native full screen on a display with a notch does not qualify, because its window has the same frame as a maximized one. So if GameHush starts in the middle of such a game, it does nothing until the player leaves the game and comes back.
+The app in front can be the wrong one, or none, at the very moment "on" is posted. So the detector looks again about a second later and takes the app in front then. If there is still no usable app, it reports `.inactive`. Finder, the Dock and other parts of the system are never taken for a game.
+
+An "on" that is only *read*, for example at launch, may be left over from a missed "off". It counts only while the app in front has a window covering a whole display, menu bar included, and stops counting as soon as that is no longer so. Native full screen on a display with a notch does not qualify, because its window has the same frame as a maximized one. So if GameHush starts in the middle of such a game, it does nothing until the player leaves the game and comes back.
 
 ## Guard process
 
-The app starts `gamehush-guard` before it first turns the shortcut off, and starts a new one at once if the guard dies. After four quick failures in a row it stops trying until the shortcut is next turned off. If the app dies for any reason, the guard reads the session file. It undoes the shortcut action if the file lists it, or if the file is unreadable, and then exits. It never writes to the session file, so the next launch still runs the "off" scripts. After a clean quit the file is gone and the guard does nothing.
+The app starts `gamehush-guard` before it first turns the shortcut off, and starts a new one at once if the guard dies. If the new one is not ready within two seconds, or dies within a minute, the guard counts as lost: the shortcut comes back on, and no guard is started until the shortcut is next turned off.
+
+When the app exits for any reason, the guard turns the shortcut back on and exits. It uses the snapshot in the session file if there is one. If the file is missing, unreadable or does not list the shortcut, it undoes without a snapshot, which changes nothing after a clean quit and leaves the shortcut off if the user's saved setting is off. It never writes to the session file, so the next launch still runs the "off" scripts.
 
 If the app and the guard are both killed, the shortcut stays off until GameHush next starts.
 
