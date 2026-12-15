@@ -11,8 +11,9 @@ public struct ActionStatus: Identifiable, Hashable, Sendable {
     public var descriptor: ActionDescriptor
     public var isEnabled: Bool
     public var isApplied: Bool
-    /// Short, user-readable. Cleared by the next success, when the user switches the action on or
-    /// off, and by "Restore everything now" once the action is undone.
+    /// Short, user-readable. An error from applying is cleared by the next success, when the user
+    /// switches the action on or off, and by "Restore everything now" once the action is undone.
+    /// An error from undoing stays until the undo succeeds.
     public var lastError: String?
 
     public var id: ActionID { descriptor.id }

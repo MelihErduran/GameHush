@@ -27,9 +27,9 @@ Everything depends on `GameHushCore`. The engine knows actions only through the 
 
 ## Engine behavior
 
-**When an action should be applied.** All of these hold: automation is not paused, the action is enabled, the engine is not held, and Game Mode is `.active`. During `.paused`, an action that is already applied stays applied if its behavior is `.undoAfterGracePeriod` and the grace period (15 s) has not run out. The period starts when the pause starts and is cancelled by `.active`. A pause never applies anything new. `.inactive` ends the grace period at once.
+**When an action should be applied.** All of these hold: automation is not paused, the action is enabled, the engine is not held, and Game Mode is `.active`. An action whose descriptor says it needs the game, as the scripts do, is not started while the game is not named yet (`.active(nil)`), but one that is applied or being applied stays. So the shortcut goes off at once, the scripts run when the game is named, and a return from a pause neither undoes them nor runs them again. During `.paused`, an action that is already applied stays applied if its behavior is `.undoAfterGracePeriod` and the grace period (15 s) has not run out. The period starts when the pause starts and is cancelled by `.active`. A pause never applies anything new. `.inactive` ends the grace period at once.
 
-**Applying.** `captureState()`, save the record, `activate`. A nil snapshot means nothing is recorded and the action is not applied. If `activate` throws, undo it with the snapshot and report the error. After a nil snapshot or any failure on the way, do not try to apply the action again until the next `.active` or until the user switches the action on.
+**Applying.** `captureState()`, save the record, `activate`. If the record does not name the game yet and the game is known now, that save adds it. A game already in the record is never replaced. A nil snapshot means nothing is recorded and the action is not applied. If `activate` throws, undo it with the snapshot and report the error. After a nil snapshot or any failure on the way, do not try to apply the action again until Game Mode next turns `.active` after a pause or `.inactive`, a different known game becomes `.active`, or the user switches the action on. The game being named is not a new start, so `.active(nil)` and then `.active` with the game try a failed action only once. A different game is a new start, also with `.active(nil)` in between.
 
 **Undoing.** `deactivate`, then remove that action from the record. When the last one is gone, the file is deleted. If `deactivate` throws, keep the record, report the error, and try again: wait 1, 5 and 30 seconds between attempts, then 60 seconds each time, until it succeeds. An action that still has to be undone is never applied on top of that. If it is wanted again, the undo is tried at once and has to succeed first, so a recorded snapshot is never replaced by a newer one.
 
@@ -37,13 +37,13 @@ A `deactivate` that succeeded is never repeated in the same run because the file
 
 **Interruptions.** An action can report that it can no longer stay applied, as the shortcut action does when the guard is lost. The engine undoes it at once, shows the message, and treats it like a failure to apply.
 
-**Errors.** An error stays in the menu after the game, so that the player sees it. The next success clears it, and so does switching the action on or off, or "Restore everything now" once the action is undone.
+**Errors.** An error stays in the menu after the game, so that the player sees it. An error from applying is cleared by the next success, by switching the action on or off, and by "Restore everything now" once the action is undone. An error from undoing stays until the undo succeeds.
 
 **Concurrency.** Calls to one action never overlap, and the latest wanted state wins. Different actions do not wait for each other, so a slow script cannot delay the shortcut. If an action is no longer wanted while `activate` is running, the engine cancels that task and then undoes it.
 
 **Start.** Before listening to the detector, undo everything in a leftover record with the trigger `.crashRecovery` and the recorded game, whatever the settings say. If the record is unreadable, undo every known action with a nil snapshot, and keep the file and apply nothing new until that has worked. Entries for unknown actions are logged and dropped.
 
-**Restore everything.** Undo every action, passing a nil snapshot for those that have no record. If a game is running, hold until the next `.inactive` or until a different known game becomes `.active`.
+**Restore everything.** Undo every action, passing a nil snapshot for those that have no record. If a game is running, hold until the next `.inactive` or until a different known game becomes `.active`. If the game was not named yet when the hold began, the first game named after that is the held one.
 
 **Shutdown.** Stop listening, undo everything, return. Anything that failed stays in the record for the guard or the next launch.
 
@@ -55,7 +55,9 @@ gamepolicyd says whether Game Mode is on, but not for which process, and it can 
 
 The app in front can be the wrong one, or none, at the very moment "on" is posted. So the detector looks again a second after the last posted "on" or app switch and takes the app in front then. A pause or an "off" cancels that second look. If there is still no usable app, it reports `.inactive`. Finder, the Dock and other parts of the system are never taken for a game.
 
-An "on" that is only *read*, for example at launch, may be left over from a missed "off". It counts only while the app in front has a window covering a whole display, menu bar included, and stops counting as soon as that is no longer so. Native full screen on a display with a notch does not qualify, because its window has the same frame as a maximized one. So if GameHush starts in the middle of such a game, it does nothing until the player leaves the game and comes back.
+Until the second look, the game is not named: the detector reports `.active(nil)`, which means on, game not known yet. A game the second look has named counts as settled until the state is `.inactive`. If a later first look finds that same game, or finds no usable app, the settled game keeps its name at once. That is the usual return from a pause. A pause never names a game that is not settled either, so a pause before the second look reports `.paused(nil)`. The app taken at the first look is still watched, and if it exits, the state is `.inactive`.
+
+An "on" that is only *read*, for example at launch, may be left over from a missed "off". It counts only while the app in front has a window covering a whole display, menu bar included, and stops counting as soon as that is no longer so. That app is named at once, as a settled game. Native full screen on a display with a notch does not qualify, because its window has the same frame as a maximized one. So if GameHush starts in the middle of such a game, it does nothing until the player leaves the game and comes back.
 
 ## Guard process
 

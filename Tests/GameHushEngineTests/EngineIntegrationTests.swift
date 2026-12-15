@@ -80,4 +80,37 @@ import Testing
         try await eventually("file removed") { !FileManager.default.fileExists(atPath: paths.sessionFile.path) }
         await engine.shutdown()
     }
+
+    /// Game Mode turns on before the detector knows the game, as it does for every posted "on".
+    @Test func scriptsRunOnlyOnceTheGameIsNamedAndGetItsName() async throws {
+        let folder = try ScriptFolder()
+        defer { folder.remove() }
+        let paths = AppPaths(root: folder.root.appending(path: "support", directoryHint: .isDirectory))
+        try paths.createDirectories()
+        try folder.add("on", #"echo "$GAMEHUSH_GAME_NAME $GAMEHUSH_GAME_BUNDLE_ID" > "$OUT/on""#, in: paths.onHooksDirectory)
+        try folder.add("off", #"echo "$GAMEHUSH_GAME_NAME $GAMEHUSH_GAME_BUNDLE_ID" > "$OUT/off""#, in: paths.offHooksDirectory)
+
+        let detector = FakeDetector()
+        let shortcut = FakeAction("spotlight-shortcut")
+        let engine = AutomationEngine(
+            detector: detector,
+            actions: [shortcut, HooksAction(paths: paths, runner: HookRunner(timeout: .seconds(10), killGracePeriod: .seconds(1)))],
+            store: FileSessionStore(fileURL: paths.sessionFile),
+            settings: MemorySettings(),
+            clock: ManualClock()
+        )
+        await engine.start()
+        detector.send(.active(nil))
+        try await eventually("the shortcut is applied") { shortcut.finished.count == 2 }
+
+        detector.send(.active(game))
+        try await eventually("the on script ran") { folder.evidence("on")?.hasSuffix("\n") == true }
+        #expect(folder.evidence("on") == "Example Game com.example.game\n")
+
+        detector.send(.inactive)
+        try await eventually("the off script ran") { folder.evidence("off")?.hasSuffix("\n") == true }
+        #expect(folder.evidence("off") == "Example Game com.example.game\n")
+        try await eventually("file removed") { !FileManager.default.fileExists(atPath: paths.sessionFile.path) }
+        await engine.shutdown()
+    }
 }

@@ -32,8 +32,11 @@ public actor AutomationEngine: AutomationControlling {
     private var gameMode: GameModeState = .inactive
     private var isAutomationPaused: Bool
     private var isHeld = false
-    /// The game that was running when the hold began, if it was known.
+    /// The game that was running when the hold began, or the first one named after it.
     private var heldGame: GameIdentity?
+    /// The last game named since Game Mode last turned `.active`, to tell a change of game from
+    /// the game being named.
+    private var namedGame: GameIdentity?
     private var isGracePeriodOver = false
     private var graceTimer: Task<Void, Never>?
     private var isStarted = false
@@ -213,9 +216,22 @@ public actor AutomationEngine: AutomationControlling {
         switch state {
         case .active(let game):
             stopGraceTimer()
-            // The held game may stay open behind this one, so there may be no `.inactive` between.
-            if let game, let heldGame, game.processIdentifier != heldGame.processIdentifier { endHold() }
-            for slot in slots { slot.isSkippedUntilNextActive = false }
+            if let game, isHeld {
+                // A hold that began before the game was named holds the first game named.
+                if heldGame == nil { heldGame = game }
+                // The held game may stay open behind this one, so there may be no `.inactive` between.
+                if game.processIdentifier != heldGame?.processIdentifier { endHold() }
+            }
+            let isTurningOn = if case .active = previous { false } else { true }
+            if isTurningOn { namedGame = nil }
+            // Naming the game is not a new start, so that an action that failed is not tried twice.
+            // Another game is one, also with an unknown game in between.
+            let isOtherGame =
+                if let game, let namedGame { game.processIdentifier != namedGame.processIdentifier } else { false }
+            if isTurningOn || isOtherGame {
+                for slot in slots { slot.isSkippedUntilNextActive = false }
+            }
+            if let game { namedGame = game }
             trigger = .gameStarted
         case .paused:
             if case .paused = previous {} else { startGraceTimer() }
@@ -289,7 +305,8 @@ public actor AutomationEngine: AutomationControlling {
         }
         switch gameMode {
         case .active:
-            return true
+            // An action that needs the game waits for its name, but keeps what is applied or being applied.
+            return !waitsForGame(slot) || slot.isActivated || slot.isApplying
         case .paused:
             // A pause never applies anything new, but may keep what is applied or being applied.
             return slot.action.descriptor.pauseBehavior == .undoAfterGracePeriod
@@ -298,6 +315,10 @@ public actor AutomationEngine: AutomationControlling {
         case .inactive:
             return false
         }
+    }
+
+    private func waitsForGame(_ slot: Slot) -> Bool {
+        slot.action.descriptor.needsGame && gameMode.game == nil
     }
 
     private func undoNeeded(_ slot: Slot) -> Undo? {
@@ -371,8 +392,9 @@ public actor AutomationEngine: AutomationControlling {
             skipUntilNextActive(slot)
             return
         }
-        // Nothing has changed yet, so if it is no longer wanted, stopping here is enough.
-        guard isWanted(slot) else { return }
+        // Nothing has changed yet, so if it is no longer wanted, stopping here is enough. The same
+        // goes for an action that needs the game if the game is no longer known.
+        guard isWanted(slot), !waitsForGame(slot) else { return }
         do {
             try saveEntry(for: slot, snapshot: snapshot)
         } catch {
@@ -493,6 +515,9 @@ public actor AutomationEngine: AutomationControlling {
         if file == .unreadable { writeFile() }
         guard file != .unreadable else { throw EngineError.unreadableLeftoverNotRestored }
         var next = record ?? SessionRecord(game: gameMode.game)
+        // A record begun before the game was named gets the name now, before the action that may
+        // need it runs. A name already there stays: it is the game the session began with.
+        if next.game == nil { next.game = gameMode.game }
         next.actions[slot.id] = ActionRecord(snapshot: snapshot, appliedAt: Date())
         try store.save(next)
         record = next
@@ -627,8 +652,9 @@ private final class Slot {
     var isApplying = false
     /// For undo requests that have no record: "Restore everything" and an unreadable leftover.
     var needsUndoWithoutSnapshot = false
-    /// Set after applying failed, was interrupted or found the change already in place. Also ends
-    /// when the user switches the action on.
+    /// Set after applying failed, was interrupted or found the change already in place. Ends when
+    /// Game Mode turns on again or another game becomes active, but not when the game is named.
+    /// Also ends when the user switches the action on.
     var isSkippedUntilNextActive = false
 
     /// The wanted state at the last update, and why it changed. Passed to the action.
