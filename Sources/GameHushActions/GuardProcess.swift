@@ -9,18 +9,44 @@ import Synchronization
 /// process group, such as Ctrl-C under `swift run`, do not reach it. It writes `ready` to its
 /// standard output once it is watching. It watches the app through kqueue rather than a shared file
 /// descriptor, so a script the app started cannot hide the app's death by holding one open.
+///
+/// Once a guard has reported ready, its exit is noticed at once and a new one is started, because
+/// the shortcut may be off for as long as the app runs. Guards that keep dying soon after starting
+/// are restarted with growing waits, and after a few in a row not at all until the next
+/// `ensureRunning`.
 public actor GuardProcess: CrashGuarding {
     static let defaultReadyTimeout: Duration = .seconds(5)
+    /// A guard that exits sooner than this after reporting ready counts as a quick failure.
+    static let quickExitWindow: Duration = .seconds(60)
+    /// The wait before the first, second and third restart in a row of quick failures. After that
+    /// the guard is not restarted.
+    static let relaunchDelays: [Duration] = [.zero, .seconds(1), .seconds(5)]
+
+    private struct RunningGuard {
+        /// Tells this guard's exit event from a later guard's, whatever their PIDs.
+        let id: Int
+        let pid: pid_t
+        let readyAt: Duration
+        let exitSource: any DispatchSourceProcess
+    }
 
     private let executableURL: URL
     private let sessionFile: URL
     private let readyTimeout: Duration
     private let clock: any Clock<Duration>
-    /// A guard that reported ready. It is our child and is not collected until it has exited, so
+    /// Time on `clock` since this object was made.
+    private let elapsed: @Sendable () -> Duration
+    /// A guard that reported ready. It is our child and is collected only once it has exited, so
     /// its PID cannot be reused while this is set.
-    private var runningGuard: pid_t?
-    /// Shared by concurrent callers, so that they never start two guards.
-    private var pendingLaunch: Task<pid_t, any Error>?
+    private var runningGuard: RunningGuard?
+    /// Shared by concurrent callers and by restarts, so that they never start two guards. It sets
+    /// `runningGuard` before it finishes, so whoever awaits it finds the guard in place.
+    private var pendingLaunch: Task<Void, any Error>?
+    private var launchCount = 0
+    /// Ready guards that exited quickly, and failed restarts, in a row.
+    private var quickFailures = 0
+    private var relaunchTask: Task<Void, Never>?
+    private var isSupervising = true
 
     /// The helper next to the running executable, both in the .app and under `swift run`.
     public static var bundledExecutableURL: URL {
@@ -38,34 +64,115 @@ public actor GuardProcess: CrashGuarding {
         )
     }
 
-    init(executableURL: URL, sessionFile: URL, readyTimeout: Duration, clock: any Clock<Duration>) {
+    init(executableURL: URL, sessionFile: URL, readyTimeout: Duration, clock: some Clock<Duration>) {
         self.executableURL = executableURL
         self.sessionFile = sessionFile
         self.readyTimeout = readyTimeout
         self.clock = clock
+        let origin = clock.now
+        elapsed = { origin.duration(to: clock.now) }
+    }
+
+    deinit {
+        runningGuard?.exitSource.cancel()
     }
 
     public func ensureRunning() async throws {
-        if let pendingLaunch {
-            _ = try await pendingLaunch.value
-            return
-        }
-        if let pid = runningGuard {
-            if Self.isRunning(pid) { return }
-            Log.crashGuard.error("gamehush-guard \(pid, privacy: .public) has exited; starting a new one")
-            runningGuard = nil
-        }
-        let options = GuardOptions(parentPID: getpid(), sessionFile: sessionFile)
-        let launch = Task { [executableURL, readyTimeout, clock] in
-            try await Self.launch(executableURL, options: options, readyTimeout: readyTimeout, clock: clock)
-        }
-        pendingLaunch = launch
-        defer { pendingLaunch = nil }
-        runningGuard = try await launch.value
+        try await launchIfNeeded(isRestart: false)
     }
 
-    /// For tests: the guard that last reported ready.
-    var runningGuardPID: pid_t? { runningGuard }
+    /// For tests, before they kill the guard: nothing is restarted or collected afterwards.
+    func stopSupervising() async {
+        isSupervising = false
+        relaunchTask?.cancel()
+        if let pendingLaunch { try? await pendingLaunch.value }
+        runningGuard?.exitSource.cancel()
+        runningGuard = nil
+    }
+
+    /// For tests.
+    var runningGuardPID: pid_t? { runningGuard?.pid }
+    var supervision: (quickFailures: Int, isRestarting: Bool) { (quickFailures, relaunchTask != nil) }
+
+    private func launchIfNeeded(isRestart: Bool) async throws {
+        if let pendingLaunch {
+            return try await pendingLaunch.value
+        }
+        if let running = runningGuard {
+            if Self.isRunning(running.pid) { return }
+            // It exited and `isRunning` collected it before its exit event was handled.
+            running.exitSource.cancel()
+            runningGuard = nil
+            Log.crashGuard.error("gamehush-guard \(running.pid, privacy: .public) has exited; starting a new one")
+        }
+        // The app asking again is a fresh start for the count of quick failures.
+        if !isRestart { quickFailures = 0 }
+
+        let options = GuardOptions(parentPID: getpid(), sessionFile: sessionFile)
+        // Isolated to this actor, so it cannot start before `pendingLaunch` is set below.
+        let launch = Task { [executableURL, readyTimeout, clock] in
+            defer { self.pendingLaunch = nil }
+            let pid = try await Self.launch(executableURL, options: options, readyTimeout: readyTimeout, clock: clock)
+            self.adopt(pid)
+        }
+        pendingLaunch = launch
+        try await launch.value
+    }
+
+    private func adopt(_ pid: pid_t) {
+        launchCount += 1
+        let id = launchCount
+        // The guard is not collected while this source exists, so the PID is still the guard's. For
+        // a child that has already exited, dispatch reports the exit at once (GuardProcessTests
+        // checks this).
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
+        source.setEventHandler { [weak self] in
+            Task { await self?.guardExited(id: id) }
+        }
+        source.resume()
+        runningGuard = RunningGuard(id: id, pid: pid, readyAt: elapsed(), exitSource: source)
+    }
+
+    private func guardExited(id: Int) {
+        guard let running = runningGuard, running.id == id else { return }
+        running.exitSource.cancel()
+        runningGuard = nil
+        let pid = running.pid
+        let status = Self.collect(pid)
+        let wasQuick = elapsed() - running.readyAt < Self.quickExitWindow
+        quickFailures = wasQuick ? quickFailures + 1 : 1
+        Log.crashGuard.error("gamehush-guard \(pid, privacy: .public) \(status, privacy: .public) while GameHush runs")
+        if isSupervising && relaunchTask == nil {
+            relaunchTask = Task { await self.relaunch() }
+        }
+    }
+
+    private func relaunch() async {
+        defer { relaunchTask = nil }
+        while runningGuard == nil {
+            guard quickFailures <= Self.relaunchDelays.count else {
+                Log.crashGuard.error(
+                    "gamehush-guard failed \(self.quickFailures, privacy: .public) times in a row; not restarting it until GameHush next needs it"
+                )
+                return
+            }
+            let delay = Self.relaunchDelays[max(quickFailures, 1) - 1]
+            if delay > .zero {
+                do {
+                    try await clock.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            guard isSupervising, !Task.isCancelled, runningGuard == nil else { return }
+            do {
+                try await launchIfNeeded(isRestart: true)
+            } catch {
+                quickFailures += 1
+                Log.crashGuard.error("Could not restart gamehush-guard: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
 
     static func isRunning(_ pid: pid_t) -> Bool {
         var status: Int32 = 0
@@ -112,6 +219,11 @@ public actor GuardProcess: CrashGuarding {
     /// Returns how it ended.
     private static func stopAndCollect(_ pid: pid_t) -> String {
         kill(pid, SIGKILL)
+        return collect(pid)
+    }
+
+    /// Waits for the child to exit, collects it and returns how it ended.
+    private static func collect(_ pid: pid_t) -> String {
         var status: Int32 = 0
         var result: pid_t
         repeat {

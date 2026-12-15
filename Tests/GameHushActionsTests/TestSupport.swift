@@ -144,7 +144,8 @@ final class RecordingAction: Action {
     }
 }
 
-/// Never waits; records every sleep. Its time stands still.
+/// Never really waits: a sleep records its length and moves the clock's time to its end. Time
+/// otherwise stands still unless a test advances it.
 final class RecordingClock: Clock {
     struct Instant: InstantProtocol {
         var offset: Duration
@@ -154,16 +155,44 @@ final class RecordingClock: Clock {
         static func < (lhs: Instant, rhs: Instant) -> Bool { lhs.offset < rhs.offset }
     }
 
-    private let sleeps = Mutex<[Duration]>([])
+    private let state = Mutex<(now: Duration, sleeps: [Duration])>((.zero, []))
+    private let neverEndingFrom: Duration?
 
-    var now: Instant { Instant(offset: .zero) }
+    /// - Parameter neverEndingFrom: Sleeps at least this long only end by cancellation, like a
+    ///   timeout that is never reached. They are not recorded.
+    init(neverEndingFrom: Duration? = nil) {
+        self.neverEndingFrom = neverEndingFrom
+    }
+
+    var now: Instant { Instant(offset: state.withLock { $0.now }) }
     var minimumResolution: Duration { .zero }
-    var recordedSleeps: [Duration] { sleeps.withLock { $0 } }
+    var recordedSleeps: [Duration] { state.withLock { $0.sleeps } }
+
+    func advance(by duration: Duration) {
+        state.withLock { $0.now += duration }
+    }
 
     func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        let duration = deadline.offset - now.offset
+        if let neverEndingFrom, duration >= neverEndingFrom {
+            try await Task.sleep(for: .seconds(86_400))
+        }
         try Task.checkCancellation()
-        sleeps.withLock { $0.append(deadline.offset) }
+        state.withLock { state in
+            state.sleeps.append(duration)
+            state.now = max(state.now, deadline.offset)
+        }
     }
+}
+
+/// Polls until `condition` holds, for things that happen in real time such as a process starting.
+func eventually(within timeout: Duration = .seconds(10), _ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
 }
 
 func makeTemporaryDirectory() throws -> URL {
