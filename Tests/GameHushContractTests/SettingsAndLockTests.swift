@@ -5,8 +5,8 @@ import Testing
 
 /// `UserDefaultsSettings` in throwaway preferences domains, never the app's own.
 @Suite struct UserDefaultsSettingsTests {
-    @Test func anUntouchedActionIsEnabledAndAutomationIsNotPaused() {
-        withThrowawayDomain { domain in
+    @Test func anUntouchedActionIsEnabledAndAutomationIsNotPaused() throws {
+        try withThrowawayDomain { domain in
             let settings = UserDefaultsSettings(suiteName: domain)
             #expect(settings.isActionEnabled(.shortcut))
             #expect(settings.isActionEnabled(ActionID(rawValue: "never-seen")))
@@ -14,8 +14,8 @@ import Testing
         }
     }
 
-    @Test func choicesAreKeptPerActionAndOutliveTheInstance() {
-        withThrowawayDomain { domain in
+    @Test func choicesAreKeptPerActionAndOutliveTheInstance() throws {
+        try withThrowawayDomain { domain in
             let settings = UserDefaultsSettings(suiteName: domain)
             settings.setAction(.scripts, enabled: false)
             settings.setAutomationPaused(true)
@@ -32,9 +32,9 @@ import Testing
         }
     }
 
-    @Test func differentDomainsDoNotShareChoices() {
-        withThrowawayDomain { first in
-            withThrowawayDomain { second in
+    @Test func differentDomainsDoNotShareChoices() throws {
+        try withThrowawayDomain { first in
+            try withThrowawayDomain { second in
                 UserDefaultsSettings(suiteName: first).setAction(.scripts, enabled: false)
                 #expect(UserDefaultsSettings(suiteName: second).isActionEnabled(.scripts))
             }
@@ -42,20 +42,16 @@ import Testing
     }
 }
 
-/// Runs `body` with a new domain name, then deletes the domain and its file in
-/// ~/Library/Preferences, also when the test fails. `removePersistentDomain` alone empties a
-/// domain but leaves the file, and so does `defaults delete`.
-private func withThrowawayDomain(_ body: (String) -> Void) {
-    let domain = "GameHushContractTests.\(UUID().uuidString)"
-    defer {
-        let defaults = Process()
-        defaults.executableURL = URL(filePath: "/usr/bin/defaults")
-        defaults.arguments = ["delete", domain]
-        defaults.standardError = FileHandle.nullDevice
-        if (try? defaults.run()) != nil { defaults.waitUntilExit() }
-        try? FileManager.default.removeItem(at: URL.libraryDirectory.appending(path: "Preferences/\(domain).plist"))
+/// Runs `body` with a domain named by an absolute path in a temporary folder, so that its file
+/// never reaches ~/Library/Preferences. A named domain cannot be cleaned up reliably: cfprefsd
+/// may write its file again after the test has deleted it.
+private func withThrowawayDomain(_ body: (String) throws -> Void) throws {
+    let directory = try TemporaryDirectory()
+    let domain = directory.file("GameHushContractTests.\(UUID().uuidString)").path
+    try withExtendedLifetime(directory) {
+        defer { UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain) }
+        try body(domain)
     }
-    body(domain)
 }
 
 /// `InstanceLock` against a second, real process: `/usr/bin/lockf`, which uses flock(2). On
