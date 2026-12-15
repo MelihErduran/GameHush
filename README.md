@@ -22,14 +22,18 @@ GameHush has been tested only on macOS 27.2.1, with one display.
 
 1. Download `GameHush-<version>.zip` from [Releases](https://github.com/MelihErduran/GameHush/releases). If your browser did not unzip it, double-click it.
 2. Drag GameHush into your Applications folder.
-3. Open GameHush. It is not notarized by Apple, so the first time, macOS will not open it and says it cannot check the app. Close that message.
+3. Open GameHush. It is not notarized by Apple, so the first time, macOS will not open it and says it cannot check the app. Click Done, not Move to Trash.
 4. Choose Apple menu > System Settings, click Privacy & Security, and scroll down to Security. Click Open Anyway for GameHush, enter your login password, and click OK. The button is only there for about an hour after you tried to open the app.
 
 After that, GameHush opens normally. These steps follow [Apple's guide](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). Since macOS 15, Control-clicking the app and choosing Open no longer gets you past this check. Nobody has tried these steps with a downloaded copy of GameHush yet.
 
 GameHush has no window and no Dock icon. Look for a game controller in the menu bar.
 
-Each release also has a `.sha256` file. To check the zip, put both files in one folder. In Terminal, go to that folder, for example with `cd ~/Downloads`, and run `shasum -a 256 -c GameHush-<version>.zip.sha256`. It should print `OK`.
+Each release also has a `.sha256` file. To check the zip, put both files in one folder. In Terminal, go to that folder, for example with `cd ~/Downloads`, and run `shasum -a 256 -c GameHush-<version>.zip.sha256`. It should print `OK`. If your browser unzipped the download and kept no zip, turn that off in the browser first (in Safari: Settings > General > Open "safe" files after downloading) and download it again.
+
+### Update
+
+Choose **Quit GameHush** from the menu, replace the app in Applications with the new one, and open it. While the old one is still running, a second copy quits without a message. macOS will probably ask you to repeat step 4, because each version is a new app to it. Your settings and hooks stay.
 
 ### Build it yourself
 
@@ -62,7 +66,7 @@ The menu:
 - **Disable Spotlight shortcut**: on by default. Turn it off and the shortcut comes back at once, even in the middle of a game.
 - **Run my scripts**: on by default. Runs your [hooks](#hooks).
 - **Pause automation**: undoes everything GameHush changed and does nothing until you turn it off again. GameHush remembers this setting the next time it starts.
-- **Restore everything now**: puts everything back at once. During a game, GameHush then leaves that game alone and starts again with the next one.
+- **Restore everything now**: puts everything back at once. During a game, GameHush then leaves that game alone and starts again with the next one. It also clears old error messages.
 - **Open hooks folder**: creates the hooks folders if needed and shows them in Finder.
 - **Launch at login**: opens GameHush when you log in. If macOS wants your approval first, an "Allow in Login Items Settings…" item appears. Not tested yet.
 - **Quit GameHush** (Command-Q): puts everything back, then quits.
@@ -73,6 +77,7 @@ The menu:
 - When you switch away from the game, macOS pauses Game Mode. Switching away means Command-Tab, or opening the Game Mode controls over the game. The shortcut comes back at once, so Spotlight works in other apps, and it goes off again when you return. Your "off" scripts wait 15 seconds. If you return sooner, they don't run. If you are away longer, they run, and your "on" scripts run again when you return.
 - When you quit the game, the shortcut comes back at once and your "off" scripts run.
 - When you turn Game Mode off yourself, the shortcut comes back too, even if you stay in the game. When your "off" scripts run in that case has not been checked.
+- If you switch straight from one open game to another, GameHush may treat both as one session. Your "on" scripts then don't run again, and the "off" scripts get the first game's name. Quitting the first game before you start the second avoids this.
 
 GameHush turns off only the shortcut for Show Spotlight search, which is Command-Space unless you changed it. The Finder search window shortcut stays on. If you turned the Spotlight shortcut off yourself in System Settings, GameHush leaves it off. That includes turning it off during a game.
 
@@ -88,6 +93,7 @@ Rules:
 - **Make each script executable.** In Terminal, `chmod +x ~/Library/Application\ Support/GameHush/hooks/*/*` does it for every file in both folders. GameHush skips files that are not executable and notes that in its log.
 - **Start each script with a `#!` line**, such as `#!/bin/sh`. Without one, the script does not start.
 - **Order**: scripts run one at a time, sorted by name character by character, so `10-a` runs before `9-b`. Start names with two digits. `off.d` follows its own name order and is not reversed. A script that fails does not stop the rest.
+- **Plain text only.** TextEdit saves formatted text unless you choose Format > Make Plain Text first.
 - Hidden files (names starting with `.`) and folders are skipped.
 - **10 second limit** per script. After that, the script and anything it started are stopped. Longer work has to go into the background, as in the second example below. If the game ends while the "on" scripts are still running, the running one is stopped, the rest are skipped, and the "off" scripts run.
 - **No input**: standard input is `/dev/null`.
@@ -140,7 +146,7 @@ ditto -c -k --keepParent "$saves" "$backups/$(date '+%Y-%m-%d %H.%M.%S').zip" </
 echo "Backing up the saves in the background"
 ```
 
-"Off" scripts also run after you have been away from a game for 15 seconds, so a backup can happen while the game is still open.
+"Off" scripts also run after you have been away from a game for 15 seconds, so a backup can happen while the game is still open. The script never deletes old backups, so clear out the folder now and then.
 
 Both examples were run with GameHush's own script runner under the same conditions GameHush uses: only the short `PATH` above, no input, and with a known game, a game with no bundle ID, and an unknown game. With a 300 MB save folder, the backup script returned in about a tenth of a second, and the zip was complete a few seconds later.
 
@@ -156,11 +162,11 @@ macOS has no public way to ask whether Game Mode is on. GameHush listens for a n
 GameHush is built so that it does not leave your Mac changed:
 
 - The shortcut change is live only. GameHush never writes it to your saved settings.
-- Before it turns the shortcut off, GameHush saves what it needs to undo it in `~/Library/Application Support/GameHush/session.json`. It also starts a small helper, `gamehush-guard`, that watches the app. If the helper is not running, the shortcut stays on, and the menu says why.
-- **Quit**: GameHush puts everything back before it quits, whether you quit from the menu or press Command-Q. It waits up to 15 seconds for your "off" scripts. Logging out or shutting down with GameHush open takes the same path in the code, but that has not been tested.
+- Before it turns the shortcut off, GameHush saves what it needs to undo it in `~/Library/Application Support/GameHush/session.json`. It also starts a small helper, `gamehush-guard`, that watches the app. If the helper cannot start, the shortcut stays on, and the menu says why.
+- **Quit**: GameHush puts everything back before it quits, whether you quit from the menu or press Command-Q. It waits up to 15 seconds for your "off" scripts. If they need longer in total, GameHush quits anyway and runs them again the next time it starts. Logging out or shutting down with GameHush open takes the same path in the code, but that has not been tested.
 - **Crash or force quit**: as soon as GameHush is gone, the helper turns the shortcut back on. The next time GameHush starts, it runs the "off" scripts it still owed. Both were tested by force-killing GameHush during a game.
-- If the helper itself dies, GameHush starts a new one.
-- **The one gap**: if GameHush and the helper are both killed, for example with `killall -9`, the shortcut stays off until GameHush starts again or you restore it by hand.
+- If the helper itself dies, GameHush starts a new one. If that fails too, it turns the shortcut back on and says so in the menu.
+- **The known gap**: if GameHush and the helper are both killed at about the same time, for example with `killall -9`, the shortcut stays off until GameHush starts again or you restore it by hand.
 
 ## Restoring by hand
 

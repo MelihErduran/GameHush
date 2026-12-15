@@ -21,28 +21,31 @@ scripts/test.sh
 
 The script runs `swift test` and passes any arguments through, for example `scripts/test.sh --filter HookRunnerTests`. It exists because on a Mac with only the Command Line Tools, SwiftPM sometimes compiles a test module without the Swift Testing macro plugin. The build then fails with "plugin for module 'TestingMacros' not found". The script points the compiler at the plugin. With full Xcode, plain `swift test` works too, and that is what CI runs.
 
-Tests use Swift Testing (`import Testing`). They must not need real Game Mode, and must not wait in real time where a clock can be injected. They must never touch the real Spotlight shortcut, `~/Library/Application Support/GameHush`, or the app's preferences. Use fakes, temporary folders and throwaway preference domains, as the existing tests do. CI runs build, test and packaging on every pull request.
+Tests use Swift Testing (`import Testing`). They must not need real Game Mode, and must not wait in real time where a clock can be injected. They must never touch the real Spotlight shortcut, `~/Library/Application Support/GameHush`, or the app's preferences. Use fakes, temporary folders and throwaway preference domains, as the existing tests do. CI runs build, test and packaging on every pull request. With only the Command Line Tools, the linker also warns about missing search paths. That is harmless.
 
 ## Trying the app without changing your Mac
 
 A debug build can run the real menu and app lifecycle against `FakeAutomationEngine`. The fake changes nothing on the Mac:
 
 ```sh
+swift build
 GAMEHUSH_DEBUG_SUPPORT_DIR="$(mktemp -d)" GAMEHUSH_DEBUG_STATE=active swift run GameHush
 ```
+
+Run `swift build` first each time: `swift run GameHush` alone does not build the `gamehush-guard` helper, which the real engine needs.
 
 - `GAMEHUSH_DEBUG_SUPPORT_DIR` (required): used instead of Application Support. The fake writes every call it gets to `fake-engine.log` in it.
 - `GAMEHUSH_DEBUG_STATE`: `idle` (the default), `active`, `unnamed`, `background`, `held`, `paused` or `error`.
 - `GAMEHUSH_DEBUG_SHUTDOWN_SECONDS`: how long the fake takes to shut down, for trying out quitting.
 
-Press Control-C in Terminal, or choose Quit GameHush, to stop it. Release builds ignore these variables. Without `GAMEHUSH_DEBUG_SUPPORT_DIR`, a debug build runs the real engine. It then uses your real support folder and preferences, and turns your real shortcut off during games.
+Press Control-C in Terminal, or choose Quit GameHush, to stop it. Release builds ignore these variables. Without `GAMEHUSH_DEBUG_SUPPORT_DIR`, a debug build runs the real engine. It then uses your real support folder and turns your real shortcut off during games. Its settings are separate from the installed app's, because a debug build has no bundle ID.
 
 ## The safety rule
 
 GameHush must never leave a Mac changed. In short:
 
 1. What is needed to undo a change is on disk before the change is made.
-2. The shortcut is only off while `gamehush-guard` is confirmed to be running.
+2. The shortcut is only turned off while `gamehush-guard` is confirmed to be running, and comes back on if the guard is lost.
 3. The record is removed only after the undo has succeeded.
 4. When the state is unknown, treat Game Mode as off and undo.
 5. A choice the user made is not ours to undo.
@@ -126,6 +129,7 @@ Things to know:
 
 - A new action is on for everyone, including people who update, until they switch it off in the menu.
 - `pauseBehavior` decides what happens when the player switches away from the game. `.undoImmediately` suits anything the user would miss at once. `.undoAfterGracePeriod` waits 15 seconds and suits anything slow or noisy.
+- If your action can become unsafe to keep while it is applied, report that through `interruptions()`. Most actions don't need it.
 - After a crash, `gamehush-guard` restores only the Spotlight shortcut. Your action is undone the next time the app starts. If waiting that long would be a problem, open an issue before you write the code.
 - Log through `Log` in `GameHushCore`. Mark a value `privacy: .public` only if a bug report needs it and it contains no file paths in the home folder.
 
