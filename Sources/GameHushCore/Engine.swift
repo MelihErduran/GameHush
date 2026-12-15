@@ -1,0 +1,66 @@
+/// User choices that outlive a session.
+public protocol SettingsStoring: Sendable {
+    /// True for an action the user has never touched.
+    func isActionEnabled(_ id: ActionID) -> Bool
+    func setAction(_ id: ActionID, enabled: Bool)
+    func isAutomationPaused() -> Bool
+    func setAutomationPaused(_ paused: Bool)
+}
+
+public struct ActionStatus: Identifiable, Hashable, Sendable {
+    public var descriptor: ActionDescriptor
+    public var isEnabled: Bool
+    public var isApplied: Bool
+    /// Short, user-readable. Cleared by the next success.
+    public var lastError: String?
+
+    public var id: ActionID { descriptor.id }
+
+    public init(descriptor: ActionDescriptor, isEnabled: Bool, isApplied: Bool = false, lastError: String? = nil) {
+        self.descriptor = descriptor
+        self.isEnabled = isEnabled
+        self.isApplied = isApplied
+        self.lastError = lastError
+    }
+}
+
+public struct EngineStatus: Hashable, Sendable {
+    public var gameMode: GameModeState
+    public var isAutomationPaused: Bool
+    /// True after "Restore everything now" during a game: nothing is reapplied until it ends.
+    public var isHeldUntilNextGame: Bool
+    public var actions: [ActionStatus]
+
+    public init(
+        gameMode: GameModeState = .inactive,
+        isAutomationPaused: Bool = false,
+        isHeldUntilNextGame: Bool = false,
+        actions: [ActionStatus] = []
+    ) {
+        self.gameMode = gameMode
+        self.isAutomationPaused = isAutomationPaused
+        self.isHeldUntilNextGame = isHeldUntilNextGame
+        self.actions = actions
+    }
+}
+
+/// Everything the menu bar needs from the engine.
+public protocol AutomationControlling: Sendable {
+    /// Undoes anything left over from an earlier run, then starts reacting to Game Mode.
+    func start() async
+    /// Yields the current status right away, then every change. Supports several consumers.
+    func statusUpdates() async -> AsyncStream<EngineStatus>
+    /// Takes effect immediately, also in the middle of a game.
+    func setAction(_ id: ActionID, enabled: Bool) async
+    func setAutomationPaused(_ paused: Bool) async
+    /// Undoes every action, including ones with no saved state, and holds until the next game.
+    func restoreEverything() async
+    /// Stops reacting and undoes everything. Returns once restoring has finished or failed.
+    func shutdown() async
+}
+
+/// Makes sure something outside this process will restore the Mac if the process dies.
+public protocol CrashGuarding: Sendable {
+    /// Returns once the guard is confirmed to be watching. Cheap when it already is.
+    func ensureRunning() async throws
+}
