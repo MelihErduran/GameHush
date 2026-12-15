@@ -224,7 +224,9 @@ func spawnShell(_ script: String) throws -> pid_t {
     defer { posix_spawnattr_destroy(&attributes) }
     posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
 
-    let argv = ["/bin/sh", "-c", script].map { strdup($0) } + [nil]
+    // On its own line: Swift 6.3 otherwise takes the literal for an array of C strings.
+    let arguments = ["/bin/sh", "-c", script]
+    let argv = arguments.map { strdup($0) } + [nil]
     let envp: [UnsafeMutablePointer<CChar>?] = [strdup("PATH=/usr/bin:/bin"), nil]
     defer { (argv + envp).forEach { free($0) } }
     var pid: pid_t = 0
