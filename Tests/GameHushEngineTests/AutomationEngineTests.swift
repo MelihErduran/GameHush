@@ -1493,7 +1493,8 @@ private struct Harness {
     }
 
     /// The reported bug: after "Restore everything now", coming back to the game from a browser
-    /// applied everything again, because the browser was taken for another game.
+    /// applied everything again, because the browser was taken for another game. The detector no
+    /// longer names the browser; this checks that the engine keeps the hold until the game is named.
     @Test func aHoldOutlastsAReturnToTheGameBeforeItIsNamed() async throws {
         let h = Harness(slowNeedsGame: true)
         try await h.startInGame(gameA)

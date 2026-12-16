@@ -45,8 +45,8 @@ enum ReadTrigger: Sendable {
 /// - At that very moment another app, or none that could be a game, may be in front. So a second
 ///   look about a second later takes the app in front then, and without one the state is `.inactive`.
 ///   Until then the game is reported as unknown, unless the first look found the game already
-///   settled in this session, or found no usable app while one is settled. That is the usual
-///   return from a pause, which then keeps its name.
+///   settled in this session, or found no usable app and the app taken last is the settled game.
+///   That is the usual return from a pause, which then keeps its name.
 /// - A reading of "on" that was not just posted (at start, on wake, after an app switch) may be
 ///   stale. It counts only while the frontmost app has a window covering a whole screen, which is
 ///   checked at every reading. Otherwise the state is `.inactive`.
