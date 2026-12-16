@@ -2,10 +2,9 @@
 
 A menu bar app that turns off the Spotlight shortcut while you play a game on your Mac and turns it back on when you stop.
 
-<!--
-Demo GIF, still to be recorded. When docs/demo.gif exists, replace this comment with:
-![The Spotlight shortcut doing nothing during a full-screen game, then working again after it](docs/demo.gif)
--->
+![Animation: the Spotlight shortcut does nothing during a full-screen game, then works again after it](docs/demo.gif)
+
+*Animated illustration, not a screen recording.*
 
 ## Why
 
