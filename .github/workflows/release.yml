@@ -83,6 +83,11 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
+            # Left by a run that stopped before publishing, or made by hand.
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+              echo "::error::The files are attached, but the release is still a draft. Publish it by hand."
+              exit 1
+            fi
             exit 0
           fi
 
