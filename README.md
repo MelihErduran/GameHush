@@ -25,7 +25,7 @@ GameHush has been tested only on macOS 27.2.1, with one display.
 3. Open GameHush. It is not notarized by Apple, so the first time, macOS will not open it and says it cannot check the app. Click Done, not Move to Trash.
 4. Choose Apple menu > System Settings, click Privacy & Security, and scroll down to Security. Click Open Anyway for GameHush, enter your login password, and click OK. The button is only there for about an hour after you tried to open the app.
 
-After that, GameHush opens normally. These steps follow [Apple's guide](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). Since macOS 15, Control-clicking the app and choosing Open no longer gets you past this check. Nobody has tried these steps with a downloaded copy of GameHush yet.
+After that, GameHush opens normally. These steps follow [Apple's guide](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac). Since macOS 15, Control-clicking the app and choosing Open no longer gets you past this check.
 
 GameHush has no window and no Dock icon. Look for a game controller in the menu bar.
 
