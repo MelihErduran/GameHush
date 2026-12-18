@@ -1,14 +1,14 @@
 # Distribution plan
 
-**Status: a plan. Nothing on this page is done yet.** Written on 17 December 2026, when the latest release was v0.1.0.
+**Status: mostly a plan.** Written on 17 December 2026, when the latest release was v0.1.0. Step 3 was added to the release workflow on 18 December 2026. It takes effect with the first release after v0.1.0 and has not run yet. Nothing else on this page is done.
 
 Installing GameHush today means downloading a zip and getting past a macOS warning in System Settings. This page says what it takes to remove the warning and to offer a one-command install, and in which order.
 
 ## Where it stands
 
 - `scripts/build-app.sh` signs the app ad hoc. There is no Developer ID and the app is not notarized, so macOS blocks it the first time it is opened. Steps 3 and 4 of the README's install section exist only because of that.
-- Pushing a tag runs `.github/workflows/release.yml`, which attaches the zip and a `.sha256` file to the release.
-- The checksum sits next to the zip. It catches a broken download, but not a zip that someone swapped.
+- Pushing a tag runs `.github/workflows/release.yml`, which attaches the zip and a `.sha256` file to the release. From the first release after v0.1.0, it also makes a build provenance attestation for the zip (step 3). v0.1.0 has none.
+- The checksum sits next to the zip. It catches a broken download, but not a zip that someone swapped. The attestation catches that, for anyone who checks it with the GitHub CLI.
 - No package manager knows about GameHush.
 
 ## The plan in short
@@ -17,7 +17,7 @@ Installing GameHush today means downloading a zip and getting past a macOS warni
 |---|---|---|
 | 1. Developer ID signing and notarization | No macOS warning | Apple Developer Program, $99 a year |
 | 2. Own Homebrew tap | A one-command install, and updates with `brew upgrade` | Step 1 |
-| 3. Build attestation | Proof that the zip was built by this repo's CI from the tagged commit | Nothing. Can be done at any time |
+| 3. Build attestation | Proof that the zip was built by this repo's CI from the tagged commit | Nothing. In the release workflow since 18 December 2026 |
 | 4. Official Homebrew cask | A shorter install command | Step 1, 30 days and enough stars |
 
 ## Decision first
@@ -90,7 +90,7 @@ If the notary service rejects the app, `xcrun notarytool log <submission ID>` wi
 
 ### Changes to `.github/workflows/release.yml`
 
-- Today the `package` job builds code from the repository and therefore gets no write access and no secrets. Keep that. Add a `sign` job between `package` and `publish` that runs on macOS in the `release` environment, takes the built app, and signs, notarizes, staples, zips and checksums it.
+- Today the `package` job builds code from the repository and therefore gets no write access and no secrets. Keep that. Add a `sign` job between `package` and `attest` that runs on macOS in the `release` environment, takes the built app, and signs, notarizes, staples, zips and checksums it. `attest` and `publish` then have to take the zip from `sign`, so that the attestation is for the zip that ships.
 - `actions/upload-artifact` does not keep file permissions. Pack the app into a tar file before handing it from one job to the next, or the executables lose their executable bit.
 - In the `sign` job, import the certificate into a temporary keychain and remove it in a step that always runs:
 
@@ -172,16 +172,27 @@ README changes: put the `brew` command first in Install, keep the zip as the sec
 
 ## Step 3: Build attestation
 
-Independent of the other steps and free for a public repository.
+Independent of the other steps and free for a public repository. Added to the release workflow on 18 December 2026. It takes effect with the first release after v0.1.0 and has not run yet.
 
-- Add GitHub's build provenance attestation to the release workflow for the zip. At the time of writing the action is `actions/attest-build-provenance`; check its current name and version. The job needs the permissions `id-token: write` and `attestations: write`.
-- Anyone can then check a download with:
+- A new job, `attest`, runs between `package` and `publish`. It downloads the `release` artifact, checks the checksum the same way `publish` does, and runs `actions/attest` v4.2.2 on the zip only, not on the `.sha256` file. With no SBOM or predicate inputs, that action makes a SLSA build provenance attestation.
+- The plan first named `actions/attest-build-provenance`. Since v4 that action only wraps `actions/attest`, and its README says new work should use `actions/attest`.
+- The job has only `id-token: write` and `attestations: write`. The action's README also lists `artifact-metadata: write`, but that is for storage records, which the action makes only with `push-to-registry: true` and only for repositories owned by an organization.
+- It is a job of its own so that the job that can sign does not build: it checks out nothing and runs no code from the repository. `publish` waits for it, so a release is never published without an attestation. If `attest` fails, re-running the failed jobs should be enough, without a new tag. That is expected, not tested.
+- The workflow does not verify the attestation itself. If such a check failed on a detail of the token's permissions, it would block a release that could only be fixed with a new tag.
+- Anyone can check a download with the GitHub CLI. It has to be signed in with `gh auth login`; signed out, it refuses.
 
   ```sh
-  gh attestation verify GameHush-<version>.zip --repo MelihErduran/GameHush
+  gh attestation verify GameHush-<version>.zip --repo MelihErduran/GameHush \
+      --signer-workflow MelihErduran/GameHush/.github/workflows/release.yml
   ```
 
-- Add that command to the README next to the checksum instructions.
+  With only `--repo`, it accepts an attestation made by any workflow in this repository. `--signer-workflow` narrows that to `release.yml`. Tried on 18 December 2026 with an attested release file of another project (GitHub CLI 2.106.0): with the right workflow it passed, with a wrong one it was refused.
+- The README's install section has the command, after the checksum instructions.
+
+After the next release:
+
+- [ ] Download the zip from the release and run the command above. It should succeed and name `.github/workflows/release.yml` at the release's tag.
+- [ ] Then change the README's paragraph about the attestation: it says the check has not been run on a GameHush release yet.
 
 ## Step 4: Official Homebrew cask
 
@@ -197,8 +208,8 @@ On 17 December 2026 the repository was a few days old and had 1 star. Until this
 
 If the answer to the decision above is no:
 
-- Step 3 still applies.
-- The README can lose its "not tested" notes by testing those things: the install steps with a downloaded zip, Launch at login, and logging out during a game.
+- Step 3 does not depend on the decision, and it is done.
+- The install steps with a downloaded zip, Launch at login, and restarting the Mac during a game were tested on 18 December 2026, and the README says so. Logging out during a game is still not tested.
 - A Homebrew *formula* that builds GameHush from source would not be quarantined. It is an untested idea with drawbacks: the user needs Swift 6.2, and the app would live inside Homebrew's folders instead of Applications.
 
 ## Not planned
@@ -214,3 +225,8 @@ Checked on 17 December 2026:
 
 - Homebrew 7.0.21's own documentation: [Acceptable Casks](https://docs.brew.sh/Acceptable-Casks), [Package Acceptance Policy](https://docs.brew.sh/Package-Acceptance-Policy), [Tap Trust](https://docs.brew.sh/Tap-Trust) and the [Cask Cookbook](https://docs.brew.sh/Cask-Cookbook).
 - Apple: [Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) and [Developer ID](https://developer.apple.com/developer-id/). The signing and notarization commands above are written from these and have not been run for GameHush.
+
+Checked on 18 December 2026, for step 3:
+
+- [`actions/attest`](https://github.com/actions/attest) v4.2.2: its README, its `action.yml`, which says `subject-path` takes a glob, and its source, which expands the glob with `@actions/glob`.
+- The help text of `gh attestation verify` in GitHub CLI 2.106.0, and its output for a release file of another project, with and without `--signer-workflow`.
