@@ -15,7 +15,17 @@ macOS Game Mode gives the game priority, but it leaves Command-Space working. Pr
 - macOS 26 or later
 - A Mac with Apple silicon
 
-GameHush has been tested only on macOS 27.2.1, with one display.
+## Tested
+
+Tested by hand on macOS 27.2.1 with one display:
+
+- Installing the `v0.1.0` zip downloaded from GitHub, with the steps below
+- A full-screen game: Command-Space does nothing during the game and works again after it
+- Restarting the Mac during a game: Command-Space works afterwards
+- Launch at login, with GameHush in the Applications folder
+- Force-quitting GameHush during a game: its helper turns the shortcut back on
+
+Not tested on macOS 26 or with a second display.
 
 ## Install
 
@@ -67,7 +77,7 @@ The menu:
 - **Pause automation**: undoes everything GameHush changed and does nothing until you turn it off again. GameHush remembers this setting the next time it starts.
 - **Restore everything now**: puts everything back at once. During a game, GameHush then leaves that game alone and starts again with the next one. It also clears old error messages.
 - **Open hooks folder**: creates the hooks folders if needed and shows them in Finder.
-- **Launch at login**: opens GameHush when you log in. If macOS wants your approval first, an "Allow in Login Items Settings…" item appears. Not tested yet.
+- **Launch at login**: opens GameHush when you log in. If macOS wants your approval first, an "Allow in Login Items Settings…" item appears. Tested with GameHush in the Applications folder.
 - **Quit GameHush** (Command-Q): puts everything back, then quits.
 
 ### During a game
@@ -162,7 +172,7 @@ GameHush is built so that it does not leave your Mac changed:
 
 - The shortcut change is live only. GameHush never writes it to your saved settings.
 - Before it turns the shortcut off, GameHush saves what it needs to undo it in `~/Library/Application Support/GameHush/session.json`. It also starts a small helper, `gamehush-guard`, that watches the app. If the helper cannot start, the shortcut stays on, and the menu says why.
-- **Quit**: GameHush puts everything back before it quits, whether you quit from the menu or press Command-Q. It waits up to 15 seconds for your "off" scripts. If they need longer in total, GameHush quits anyway and runs them again the next time it starts. Logging out or shutting down with GameHush open takes the same path in the code, but that has not been tested.
+- **Quit**: GameHush puts everything back before it quits, whether you quit from the menu or press Command-Q. It waits up to 15 seconds for your "off" scripts. If they need longer in total, GameHush quits anyway and runs them again the next time it starts. Logging out or shutting down with GameHush open takes the same path in the code. Restarting the Mac during a game was tested: the shortcut worked afterwards. Logging out was not tested.
 - **Crash or force quit**: as soon as GameHush is gone, the helper turns the shortcut back on. The next time GameHush starts, it runs the "off" scripts it still owed. Both were tested by force-killing GameHush during a game.
 - If the helper itself dies, GameHush starts a new one. If that fails too, it turns the shortcut back on and says so in the menu.
 - **The known gap**: if GameHush and the helper are both killed at about the same time, for example with `killall -9`, the shortcut stays off until GameHush starts again or you restore it by hand.
