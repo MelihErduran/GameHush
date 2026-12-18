@@ -40,14 +40,14 @@ GameHush has no window and no Dock icon. Look for a game controller in the menu 
 
 Each release also has a `.sha256` file. To check the zip, put both files in one folder. In Terminal, go to that folder, for example with `cd ~/Downloads`, and run `shasum -a 256 -c GameHush-<version>.zip.sha256`. It should print `OK`. If your browser unzipped the download and kept no zip, turn that off in the browser first (in Safari: Settings > General > Open "safe" files after downloading) and download it again.
 
-Releases after v0.1.0 also come with a build attestation from GitHub. To check it, install the [GitHub CLI](https://cli.github.com), sign in with `gh auth login`, and run this in the folder with the zip:
+Since v0.1.1, each release also comes with a build attestation from GitHub. To check it, install the [GitHub CLI](https://cli.github.com), sign in with `gh auth login`, and run this in the folder with the zip:
 
 ```sh
 gh attestation verify GameHush-<version>.zip --repo MelihErduran/GameHush \
     --signer-workflow MelihErduran/GameHush/.github/workflows/release.yml
 ```
 
-It succeeds only if the zip was built on GitHub by this repository's release workflow. v0.1.0 has no attestation, so this check has not been run on a GameHush release yet.
+It succeeds only if the zip was built on GitHub by this repository's release workflow. v0.1.0 has no attestation.
 
 ### Update
 

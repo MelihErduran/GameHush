@@ -1,13 +1,13 @@
 # Distribution plan
 
-**Status: mostly a plan.** Written on 17 December 2026, when the latest release was v0.1.0. Step 3 was added to the release workflow on 18 December 2026. It takes effect with the first release after v0.1.0 and has not run yet. Nothing else on this page is done.
+**Status: mostly a plan.** Written on 17 December 2026, when the latest release was v0.1.0. Step 3 is done: it was added to the release workflow on 18 December 2026, and v0.1.1 was the first release with an attestation. Nothing else on this page is done.
 
 Installing GameHush today means downloading a zip and getting past a macOS warning in System Settings. This page says what it takes to remove the warning and to offer a one-command install, and in which order.
 
 ## Where it stands
 
 - `scripts/build-app.sh` signs the app ad hoc. There is no Developer ID and the app is not notarized, so macOS blocks it the first time it is opened. Steps 3 and 4 of the README's install section exist only because of that.
-- Pushing a tag runs `.github/workflows/release.yml`, which attaches the zip and a `.sha256` file to the release. From the first release after v0.1.0, it also makes a build provenance attestation for the zip (step 3). v0.1.0 has none.
+- Pushing a tag runs `.github/workflows/release.yml`, which attaches the zip and a `.sha256` file to the release. Since v0.1.1, it also makes a build provenance attestation for the zip (step 3). v0.1.0 has none.
 - The checksum sits next to the zip. It catches a broken download, but not a zip that someone swapped. The attestation catches that, for anyone who checks it with the GitHub CLI.
 - No package manager knows about GameHush.
 
@@ -172,7 +172,7 @@ README changes: put the `brew` command first in Install, keep the zip as the sec
 
 ## Step 3: Build attestation
 
-Independent of the other steps and free for a public repository. Added to the release workflow on 18 December 2026. It takes effect with the first release after v0.1.0 and has not run yet.
+Independent of the other steps and free for a public repository. Added to the release workflow on 18 December 2026 and first used for v0.1.1.
 
 - A new job, `attest`, runs between `package` and `publish`. It downloads the `release` artifact, checks the checksum the same way `publish` does, and runs `actions/attest` v4.2.2 on the zip only, not on the `.sha256` file. With no SBOM or predicate inputs, that action makes a SLSA build provenance attestation.
 - The plan first named `actions/attest-build-provenance`. Since v4 that action only wraps `actions/attest`, and its README says new work should use `actions/attest`.
@@ -189,10 +189,11 @@ Independent of the other steps and free for a public repository. Added to the re
   With only `--repo`, it accepts an attestation made by any workflow in this repository. `--signer-workflow` narrows that to `release.yml`. Tried on 18 December 2026 with an attested release file of another project (GitHub CLI 2.106.0): with the right workflow it passed, with a wrong one it was refused.
 - The README's install section has the command, after the checksum instructions.
 
-After the next release:
+Tested with v0.1.1 on 18 December 2026:
 
-- [ ] Download the zip from the release and run the command above. It should succeed and name `.github/workflows/release.yml` at the release's tag.
-- [ ] Then change the README's paragraph about the attestation: it says the check has not been run on a GameHush release yet.
+- [x] The command above passed on the zip downloaded from the release. It named `.github/workflows/release.yml@refs/tags/v0.1.1`, and the attestation records commit d6ecfcb, which the tag points to.
+- [x] The same zip with one byte added was refused: GitHub has no attestation for its digest.
+- [x] The README no longer says the check is untested.
 
 ## Step 4: Official Homebrew cask
 
